@@ -1,18 +1,27 @@
-# Root gitignore for Zemicon Employee Management System
+# Root .gitignore for Zemicon Employee Management System
 
-# Environment files with credentials (do not commit secrets)
+# Environment secrets (keep example templates tracked)
 .env
-.env.local
-.env*.local
+.env.*
+!.env.example
+*.env
+*.env.*
+!*.env.example
 
 # Python
 __pycache__/
 *.py[cod]
 *$py.class
 *.venv/
+.venv/
 venv/
 env/
 .pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+*.egg-info/
 
 # Node / Next.js
 node_modules/
@@ -22,12 +31,15 @@ build/
 dist/
 *.tsbuildinfo
 next-env.d.ts
+.vercel/
 
-# Logs & temp
+# Logs & temporary files
 *.log
 npm-debug.log*
 yarn-debug.log*
 yarn-error.log*
+.pnpm-debug.log*
 .DS_Store
 Thumbs.db
-
+*.swp
+*.tmp
