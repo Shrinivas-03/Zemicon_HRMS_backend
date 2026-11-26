@@ -9,7 +9,7 @@ from app.api.dependencies import Principal, get_principal
 from app.db.base import Base
 from app.db.session import get_db
 from app.main import app
-from app.models import LeavePolicy, Profile, Role, Team, TeamMembership, UserRole
+from app.models import LeavePolicy, Profile, Team
 
 
 @pytest.fixture
@@ -19,7 +19,7 @@ def setup():
     employee, lead, outsider, team = uuid4(), uuid4(), uuid4(), uuid4()
     with Session(engine) as db:
         for uid, name in [(employee, 'Employee'), (lead, 'Lead'), (outsider, 'Outsider')]:
-            db.add(Profile(id=uid, employee_code=str(uid), full_name=name, email=f'{uid}@example.com'))
+            db.add(Profile(id=uid, name=name, email=f'{uid}@example.com'))
         db.add(Team(id=team, name='Team'))
         db.add_all([LeavePolicy(leave_type=k, minimum_notice_minutes=v) for k, v in [('casual',1440),('wfh',120),('half_day',120),('sick',0),('emergency',0)]])
         db.commit()

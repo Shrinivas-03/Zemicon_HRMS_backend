@@ -1,4 +1,5 @@
 from datetime import datetime, timezone
+from decimal import Decimal
 from typing import Literal
 from uuid import UUID
 from fastapi import APIRouter, Depends, HTTPException, Query
@@ -6,7 +7,7 @@ from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 from app.api.dependencies import Principal, get_principal
 from app.db.session import get_db
-from app.models import AuditLog, LeavePolicy, LeaveRequest
+from app.models import AuditLog, LeavePolicy, LeaveRequest, NotificationRecord, Profile
 from app.schemas.leave import Decision, LeaveType, PolicyUpdate, RequestCreate, RequestOut, Status
 
 router = APIRouter(prefix='/leave', tags=['leave'])
@@ -28,8 +29,8 @@ def visible(row: LeaveRequest, user: Principal):
 
 @router.get('/policies')
 def policies(user: Principal = Depends(get_principal), db: Session = Depends(get_db)):
-    rows = db.scalars(select(LeavePolicy).where(LeavePolicy.is_active.is_(True))).all()
-    return [{'leave_type': p.leave_type, 'minimum_notice_minutes': p.minimum_notice_minutes, 'effective_from': p.effective_from} for p in rows]
+    rows = db.scalars(select(LeavePolicy)).all()
+    return [{'leave_type': p.leave_type, 'minimum_notice_minutes': p.minimum_notice_minutes} for p in rows]
 
 
 @router.patch('/policies/{leave_type}')
@@ -41,8 +42,7 @@ def change_policy(leave_type: LeaveType, data: PolicyUpdate, user: Principal = D
         raise HTTPException(404, 'Policy not found')
     previous = policy.minimum_notice_minutes
     policy.minimum_notice_minutes = data.minimum_notice_minutes
-    policy.updated_by = user.id
-    db.add(AuditLog(actor_id=user.id, action='policy_updated', record_type='leave_policy', record_id=policy.id, details={'previous_notice_minutes': previous, 'new_notice_minutes': data.minimum_notice_minutes}))
+    db.add(AuditLog(actor_id=user.id, action='policy_updated', record_type='leave_policy', record_id=str(policy.id), details={'previous_notice_minutes': previous, 'new_notice_minutes': data.minimum_notice_minutes}))
     db.commit()
     return {'leave_type': policy.leave_type, 'minimum_notice_minutes': policy.minimum_notice_minutes}
 
@@ -52,16 +52,25 @@ def create_request(data: RequestCreate, user: Principal = Depends(get_principal)
     if data.team_id not in user.team_ids:
         raise HTTPException(403, 'Team membership required')
     start, end = data.start_at.astimezone(timezone.utc), data.end_at.astimezone(timezone.utc)
-    minutes = (end - start).total_seconds() / 60
-    if minutes < 1 or minutes != int(minutes):
+    elapsed_minutes = (end - start).total_seconds() / 60
+    if elapsed_minutes < 1 or elapsed_minutes != int(elapsed_minutes):
         raise HTTPException(422, 'Duration must be a positive whole number of minutes')
-    policy = db.scalar(select(LeavePolicy).where(LeavePolicy.leave_type == data.leave_type, LeavePolicy.is_active.is_(True), LeavePolicy.effective_from <= func.current_date()))
+    calendar_days = (data.end_at.date() - data.start_at.date()).days + 1
+    if data.leave_type == 'half_day':
+        if calendar_days != 1:
+            raise HTTPException(422, 'Half-day requests must start and end on the same date')
+        minutes = 240
+    elif data.leave_type == 'wfh' and calendar_days == 1:
+        minutes = int(elapsed_minutes)
+    else:
+        minutes = calendar_days * 480
+    policy = db.scalar(select(LeavePolicy).where(LeavePolicy.leave_type == data.leave_type))
     if not policy:
         raise HTTPException(422, 'No active leave policy')
     now = datetime.now(timezone.utc)
     if policy.minimum_notice_minutes and (start - now).total_seconds() < policy.minimum_notice_minutes * 60:
         raise HTTPException(422, 'Minimum advance notice not met')
-    row = LeaveRequest(employee_id=user.id, team_id=data.team_id, leave_type=data.leave_type, start_at=start, end_at=end, duration_minutes=int(minutes), reason=data.reason.strip(), supporting_information=data.supporting_information, status='pending', notice_minutes_at_submission=policy.minimum_notice_minutes)
+    row = LeaveRequest(employee_id=user.id, team_id=data.team_id, leave_type=data.leave_type, start_at=start, end_at=end, duration_days=Decimal(minutes) / Decimal(480), duration_minutes=minutes, reason=data.reason.strip(), supporting_information=data.supporting_information, status='pending', notice_minutes_at_submission=policy.minimum_notice_minutes)
     if not row.reason:
         raise HTTPException(422, 'Reason is required')
     db.add(row)
@@ -115,7 +124,19 @@ def decide(request_id: UUID, data: Decision, user: Principal = Depends(get_princ
     row.approved_by = user.id
     row.decision_reason = reason
     row.decided_at = datetime.now(timezone.utc)
-    db.add(AuditLog(actor_id=user.id, action='leave_decided', record_type='leave_request', record_id=row.id, details={'decision': data.decision, 'reason': reason}))
+    db.add(AuditLog(actor_id=user.id, action='leave_decided', record_type='leave_request', record_id=str(row.id), details={'decision': data.decision, 'reason': reason}))
+    if data.decision == 'approved':
+        recipient_ids = db.scalars(select(Profile.id).where(Profile.is_active.is_(True))).all()
+        db.add_all([
+            NotificationRecord(
+                user_id=recipient_id,
+                event_type='leave_request_approved',
+                title='Leave request approved',
+                message='A leave request has been approved.',
+                link_url='/leave',
+            )
+            for recipient_id in recipient_ids
+        ])
     db.commit()
     db.refresh(row)
     return row

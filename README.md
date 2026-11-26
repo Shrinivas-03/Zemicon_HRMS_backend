@@ -1,19 +1,34 @@
 # Zemicon Workspace API
 
-FastAPI backend for the Zemicon Workspace employee management system. This repository includes the existing in-memory user and task endpoints and the Leave Management API.
+FastAPI backend for the Zemicon Workspace employee management system. Local accounts, invitation links, and password recovery are managed by this API. Supabase Auth is not used for application sign-in.
 
 ## Requirements
 
 - Python 3.12 or newer
 - [uv](https://docs.astral.sh/uv/)
+- PostgreSQL
 
 ## Setup
 
-Copy `.env.example` to `.env` and configure `DATABASE_URL`, `MIGRATION_DATABASE_URL`, `SUPABASE_URL`, `SUPABASE_PUBLISHABLE_KEY`, `FRONTEND_ORIGIN`, and `APP_TIMEZONE`. Keep credentials out of Git. Then install dependencies:
+Copy `.env.example` to `.env`, then configure `DATABASE_URL`, `AUTH_SECRET_KEY`, `RESEND_API_KEY`, `RESEND_FROM_EMAIL`, `FRONTEND_ORIGIN`, `SUPABASE_URL`, and the backend-only `SUPABASE_SECRET_KEY`. Authentication uses the local `users` table and signed workspace tokens; Supabase Auth is not used. Generate a strong signing secret with:
+
+```bash
+python -c 'import secrets; print(secrets.token_urlsafe(48))'
+```
+
+Keep the signing secret and Resend API key only in the backend environment. Use the same `DATABASE_URL` for application access and Alembic migrations. Add and verify `zemicon.in` in Resend, publish the SPF/DKIM records Resend provides, and use `nexus@zemicon.in` as the sender. Messages are delivered by Resend; the Zoho mailbox is the sender identity, not the outbound SMTP relay. Install dependencies:
 
 ```bash
 uv sync
 ```
+
+Apply the additive schema migration before starting local authentication:
+
+```bash
+uv run alembic upgrade head
+```
+
+The migrations preserve profile IDs and employee data, create `users` and `password_reset_tokens`, and backfill accounts with no password hash. The leave-policy migration creates any missing policy rows without overwriting rules already configured by an administrator. The MoM migration extends the existing meeting schema and adds private attachment metadata. Existing users must use **Forgot password** once to set a local password. No Supabase password can be transferred.
 
 ## Run locally
 
@@ -23,21 +38,37 @@ uv run uvicorn app.main:app --reload
 
 The API runs at `http://127.0.0.1:8000`. Health: `/health`; Swagger UI: `/docs`.
 
-## API areas
+## Authentication and access
 
-- `/api/v1/users` and `/api/v1/tasks` provide the existing in-memory user and task endpoints.
-- `/api/v1/leave` provides leave policies, requests, summaries, and lead decisions. Leave endpoints require a Supabase bearer access token and an active profile; identity is verified with Supabase Auth, and roles/team membership come from the database.
+- `POST /api/v1/auth/login` checks the local Argon2id password hash and returns a short-lived signed bearer token. The frontend stores it in an HttpOnly cookie.
+- `POST /api/v1/auth/logout` revokes the current token version.
+- `POST /api/v1/auth/password-reset` requests an email reset link; responses do not reveal whether an account exists.
+- `POST /api/v1/auth/password-reset/complete` consumes a one-time link and updates the hash.
+- `/api/v1/auth/me` returns the active profile, assigned roles, team memberships, and permissions.
+- Admin invitation create/list/resend/revoke routes send one-time links through the Resend API. Invitation tokens are stored only as SHA-256 digests and are consumed on acceptance.
+- `/api/v1/users` manages profiles, roles, and local account activation. Deactivation revokes existing tokens.
+- `/api/v1/leave` provides leave policies, requests, summaries, and lead decisions. Leave access uses the same local bearer token and database-backed roles.
+- `/api/v1/notifications` provides a per-user notification feed and read-state controls. Approved leave decisions notify active workspace users without including leave reasons or other sensitive details.
+- `/api/v1/meetings` provides MoM list, detail, draft, publish, archive, and private attachment operations. Hidden MoMs are filtered in database queries according to creator, attendee, Lead, and Admin access.
+- `/api/v1/tasks/from-action-point/{action_point_id}` creates and links a task transactionally; it uses the shared task creation service and assignment notification flow.
+- `/api/v1/tasks` continues to provide the existing task API.
 
-Leave request endpoints include `GET /policies`, `PATCH /policies/{leave_type}`, `POST /requests`, `GET /requests`, `GET /requests/{id}`, `PATCH /requests/{id}/decision`, and `GET /summary` under `/api/v1/leave`. The `scope` query supports `mine`, `team`, and `organization`, subject to role checks. New requests start pending, and only the assigned team Lead can decide a pending request. Policy changes and decisions are audited. Remaining leave balances are not calculated because entitlements have not been configured.
+Supabase may still be configured for the existing database or task data adapter, but Supabase Auth keys are not needed for application authentication. Do not expose any Supabase secret key to the frontend.
 
-## Database migrations and tests
+Leave request endpoints include `GET /policies`, `PATCH /policies/{leave_type}`, `POST /requests`, `GET /requests`, `GET /requests/{id}`, `PATCH /requests/{id}/decision`, and `GET /summary` under `/api/v1/leave`. Only Admins can change the minimum advance notice. The API records policy changes in the audit log and checks the current rule when each request is submitted. Notice values are expressed in whole hours in the Settings page and as minutes in the API. Remaining leave balances are not calculated because entitlement accounting has not been implemented.
 
-Before applying migrations, inspect the development database and project reference and confirm there are no conflicting tables. The Alembic migration enables row level security without direct client policies; the backend database role needs appropriate privileges. Migrations are never run at application startup. Do not run them against an unidentified or production database.
+MoM attachments use the private `SUPABASE_MOM_BUCKET` (default `mom-attachments`). The backend provisions the bucket as private on first upload, enforces a 10 MiB default limit and file type allowlist, and returns five-minute signed downloads only after checking MoM visibility. `SUPABASE_SECRET_KEY` must have Storage permissions. Configure `SUPABASE_MOM_BUCKET` or `MOM_ATTACHMENT_MAX_BYTES` only when changing the defaults.
 
-Run the isolated leave API tests with:
+## Existing Admin account
+
+After the migration, existing profiles receive local account rows with a null password. Use **Forgot password** from the frontend to set the first password through Resend. If email delivery is unavailable, an operator can set it interactively without placing the password in shell history:
 
 ```bash
-uv run python -m pytest -q
+uv run python -m app.cli set-password --email admin@example.com
 ```
 
-Tests use an in-memory SQLite database and do not access Supabase.
+The command only updates an existing active local account; it does not create roles or profiles.
+
+## Database history
+
+`001_leave`, `002_auth_access_management`, and `003_unique_employee_codes` preserve their existing schema/data changes. `004_local_user_auth` adds local user accounts and reset-token storage while preserving existing profile and invitation records. `005_leave_policy_setup` ensures the leave policy table and default policy rows exist without replacing configured rules. `006_minutes_of_meeting` adds publication/archive metadata, indexes, reference links, and attachment metadata. `007_mom_status_constraints` allows the workflow's invited-attendee and archived-meeting statuses. Migrations are not run automatically at API startup.

@@ -1,15 +1,22 @@
-from fastapi import FastAPI, HTTPException, Header, Query
+from fastapi import FastAPI, HTTPException, Depends, Request
 from fastapi.middleware.cors import CORSMiddleware
-from typing import List, Optional
+from typing import List
 from datetime import datetime, date
+from uuid import UUID
+from sqlalchemy.orm import Session
 
-from app.schemas.tasks import (
-    Task, TaskCreateRequest, TaskUpdateRequest, TaskStatusChangeRequest,
-    TaskCommentRequest, TaskStatus, UserProfile, UserRole, UserCreateRequest
-)
+from app.schemas.tasks import Task, TaskCreateRequest, TaskStatusChangeRequest, TaskCommentRequest, TaskStatus, UserProfile, UserRole
 from app.task_store import store
 from app.api.v1.leave import router as leave_router
+from app.api.v1.access import router as access_router
+from app.api.v1.auth import router as auth_router
+from app.api.v1.meetings import router as meetings_router
+from app.api.v1.notifications import router as notifications_router
+from app.api.dependencies import Principal, get_principal, require_lead_or_admin
 from app.core.config import get_settings
+from app.db.session import get_db
+from app.schemas.meetings import ActionPointTaskCreate
+from app.services.tasks import create_task_from_action_point, create_workspace_task
 
 app = FastAPI(title="Zemicon Workspace API", version="0.1.0")
 
@@ -23,37 +30,16 @@ app.add_middleware(
 
 
 app.include_router(leave_router, prefix="/api/v1")
+app.include_router(access_router, prefix="/api/v1")
+app.include_router(auth_router, prefix="/api/v1")
+app.include_router(meetings_router, prefix="/api/v1")
+app.include_router(notifications_router, prefix="/api/v1")
 
 
-def get_current_user(
-    x_user_id: Optional[str] = Header(default=None),
-    x_user_role: Optional[str] = Header(default="admin")
-) -> UserProfile:
-    users = store.get_users()
-    if x_user_id:
-        user = store.get_user(x_user_id)
-        if user:
-            return user
-
-    try:
-        parsed_role = UserRole(x_user_role)
-    except (ValueError, TypeError):
-        parsed_role = UserRole.ADMIN
-
-    for u in users:
-        if u.role == parsed_role:
-            return u
-
-    # Bootstrap default admin profile if database has zero users
-    default_admin = UserProfile(
-        id="default-admin-1",
-        name="Workspace Admin",
-        email="admin@zemicon.com",
-        role=parsed_role,
-        department="Leadership",
-        is_active=True
-    )
-    return default_admin
+def get_current_user(principal: Principal = Depends(get_principal)) -> UserProfile:
+    # Convert authenticated, database-backed roles for the legacy task store.
+    role = UserRole.ADMIN if 'Admin' in principal.roles else UserRole.LEAD if 'Lead' in principal.roles else UserRole.EMPLOYEE
+    return UserProfile(id=str(principal.id), name=principal.name, email=principal.email, role=role)
 
 
 @app.get("/health")
@@ -61,54 +47,12 @@ async def health() -> dict[str, str]:
     return {"status": "ok"}
 
 
-@app.get("/api/v1/users", response_model=List[UserProfile])
-async def list_users():
-    return store.get_users()
-
-
-@app.post("/api/v1/users", response_model=UserProfile)
-async def add_user(
-    req: UserCreateRequest,
-    x_user_id: Optional[str] = Header(default=None),
-    x_user_role: Optional[str] = Header(default="admin")
-):
-    current_user = get_current_user(x_user_id, x_user_role)
-
-    # Permission check (Sec 1.2 / 2.1 in Readme):
-    # - Only Admins can add Lead or Admin roles.
-    # - Leads can invite/add Employees only.
-    # - Employees cannot add users.
-    if current_user.role == UserRole.EMPLOYEE:
-        raise HTTPException(status_code=403, detail="Employees do not have permission to invite or add users.")
-
-    if current_user.role == UserRole.LEAD and req.role != UserRole.EMPLOYEE:
-        raise HTTPException(
-            status_code=403,
-            detail="Leads can only invite Employees. Only Admins can create or assign Lead and Admin roles."
-        )
-
-    if not req.name.strip():
-        raise HTTPException(status_code=400, detail="User full name is required.")
-
-    if not req.email.strip() or "@" not in req.email:
-        raise HTTPException(status_code=400, detail="A valid email address is required.")
-
-    try:
-        new_user = store.create_user(req)
-        return new_user
-    except ValueError as e:
-        raise HTTPException(status_code=400, detail=str(e))
-
-
-
 @app.get("/api/v1/tasks", response_model=List[Task])
 async def list_tasks(
-    view: Optional[str] = "all",
-    status: Optional[str] = None,
-    x_user_id: Optional[str] = Header(default=None),
-    x_user_role: Optional[str] = Header(default="admin")
+    view: str = "all",
+    status: str | None = None,
+    current_user: UserProfile = Depends(get_current_user),
 ):
-    current_user = get_current_user(x_user_id, x_user_role)
     tasks = store.get_tasks_for_user(current_user.id, current_user.role)
     today = date.today()
 
@@ -156,10 +100,8 @@ async def list_tasks(
 
 @app.get("/api/v1/tasks/summary")
 async def tasks_summary(
-    x_user_id: Optional[str] = Header(default=None),
-    x_user_role: Optional[str] = Header(default="admin")
+    current_user: UserProfile = Depends(get_current_user),
 ):
-    current_user = get_current_user(x_user_id, x_user_role)
     tasks = store.get_tasks_for_user(current_user.id, current_user.role)
     today = date.today()
 
@@ -199,24 +141,31 @@ async def tasks_summary(
 
 
 @app.post("/api/v1/tasks", response_model=Task)
-async def create_task(
+def create_task(
     req: TaskCreateRequest,
-    x_user_id: Optional[str] = Header(default=None),
-    x_user_role: Optional[str] = Header(default="admin")
+    request: Request,
+    principal: Principal = Depends(get_principal),
+    db: Session = Depends(get_db),
 ):
-    current_user = get_current_user(x_user_id, x_user_role)
-    if not req.title.strip():
-        raise HTTPException(status_code=400, detail="Title cannot be empty")
-    return store.create_task(req, current_user)
+    return create_workspace_task(db, req, principal, request)
+
+
+@app.post("/api/v1/tasks/from-action-point/{action_point_id}", response_model=Task)
+def create_task_from_mom_action_point(
+    action_point_id: UUID,
+    req: ActionPointTaskCreate,
+    request: Request,
+    principal: Principal = Depends(require_lead_or_admin),
+    db: Session = Depends(get_db),
+):
+    return create_task_from_action_point(db, action_point_id, req, principal, request)
 
 
 @app.get("/api/v1/tasks/{task_id}", response_model=Task)
 async def get_task_details(
     task_id: str,
-    x_user_id: Optional[str] = Header(default=None),
-    x_user_role: Optional[str] = Header(default="admin")
+    current_user: UserProfile = Depends(get_current_user),
 ):
-    current_user = get_current_user(x_user_id, x_user_role)
     task = store.get_task_by_id(task_id, current_user.id, current_user.role)
     if not task:
         raise HTTPException(status_code=404, detail="Task not found or access restricted")
@@ -227,10 +176,8 @@ async def get_task_details(
 async def update_status(
     task_id: str,
     req: TaskStatusChangeRequest,
-    x_user_id: Optional[str] = Header(default=None),
-    x_user_role: Optional[str] = Header(default="admin")
+    current_user: UserProfile = Depends(get_current_user),
 ):
-    current_user = get_current_user(x_user_id, x_user_role)
     task = store.get_task_by_id(task_id, current_user.id, current_user.role)
     if not task:
         raise HTTPException(status_code=404, detail="Task not found or access restricted")
@@ -252,10 +199,8 @@ async def update_status(
 async def add_task_comment(
     task_id: str,
     req: TaskCommentRequest,
-    x_user_id: Optional[str] = Header(default=None),
-    x_user_role: Optional[str] = Header(default="admin")
+    current_user: UserProfile = Depends(get_current_user),
 ):
-    current_user = get_current_user(x_user_id, x_user_role)
     task = store.get_task_by_id(task_id, current_user.id, current_user.role)
     if not task:
         raise HTTPException(status_code=404, detail="Task not found or access restricted")

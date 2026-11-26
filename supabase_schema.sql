@@ -18,6 +18,35 @@ CREATE TABLE IF NOT EXISTS public.profiles (
     updated_at TIMESTAMPTZ DEFAULT NOW()
 );
 
+-- 1a. LEAVE NOTICE POLICIES
+CREATE TABLE IF NOT EXISTS public.leave_policies (
+    id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
+    request_type TEXT UNIQUE NOT NULL,
+    advance_notice_hours INTEGER NOT NULL DEFAULT 0,
+    requires_approval BOOLEAN DEFAULT TRUE,
+    annual_allowance INTEGER,
+    description TEXT,
+    created_at TIMESTAMPTZ DEFAULT NOW(),
+    updated_at TIMESTAMPTZ DEFAULT NOW()
+);
+
+INSERT INTO public.leave_policies
+    (id, request_type, advance_notice_hours, requires_approval, description)
+SELECT uuid_generate_v4(), seed.request_type, seed.advance_notice_hours,
+       TRUE, seed.description
+FROM (VALUES
+    ('Casual leave', 24, 'Requires at least 24 hours of advance notice.'),
+    ('Sick leave', 0, 'May be requested immediately.'),
+    ('Emergency leave', 0, 'May be requested immediately.'),
+    ('Work from home', 2, 'Requires at least 2 hours of advance notice.'),
+    ('Half-day leave', 2, 'Requires at least 2 hours of advance notice.')
+) AS seed(request_type, advance_notice_hours, description)
+WHERE NOT EXISTS (
+    SELECT 1
+    FROM public.leave_policies existing
+    WHERE LOWER(existing.request_type) = LOWER(seed.request_type)
+);
+
 -- 2. TASKS TABLE
 CREATE TABLE IF NOT EXISTS public.tasks (
     id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
@@ -84,8 +113,3 @@ CREATE POLICY "Allow anon delete task_links" ON public.task_links FOR DELETE USI
 
 CREATE POLICY "Allow anon read task_updates" ON public.task_updates FOR SELECT USING (true);
 CREATE POLICY "Allow anon insert task_updates" ON public.task_updates FOR INSERT WITH CHECK (true);
-
--- Insert initial bootstrap Admin account (Section 2.2: CLI bootstrap admin)
-INSERT INTO public.profiles (name, email, role, department, is_active)
-VALUES ('Initial Admin', 'admin@zemicon.com', 'admin', 'Leadership', true)
-ON CONFLICT (email) DO NOTHING;

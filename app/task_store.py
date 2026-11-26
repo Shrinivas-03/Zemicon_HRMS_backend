@@ -3,7 +3,7 @@ import uuid
 from typing import List, Optional
 from app.schemas.tasks import (
     Task, TaskPriority, TaskStatus, TaskLink, TaskUpdate,
-    TaskCreateRequest, TaskStatusChangeRequest,
+    TaskStatusChangeRequest,
     UserProfile, UserRole, UserCreateRequest
 )
 from app.supabase_client import supabase
@@ -150,81 +150,6 @@ class TaskStore:
             if task.id == task_id:
                 return task
         return None
-
-    def create_task(self, req: TaskCreateRequest, creator: UserProfile) -> Task:
-        links_data = [
-            {"title": item.get("title", "Link"), "url": item.get("url", "")}
-            for item in (req.links or [])
-            if item.get("url")
-        ]
-
-        task_payload = {
-            "title": req.title,
-            "description": req.description or "",
-            "assigned_by_id": creator.id,
-            "assigned_by_name": creator.name,
-            "assigned_to_id": req.assigned_to_id,
-            "assigned_to_name": req.assigned_to_name,
-            "priority": req.priority.value,
-            "status": TaskStatus.NEW.value,
-            "start_date": req.start_date or None,
-            "due_date": req.due_date or None,
-            "is_hidden": req.is_hidden,
-        }
-
-        try:
-            res = supabase.table("tasks").insert(task_payload).execute()
-            if res.data and len(res.data) > 0:
-                t_item = res.data[0]
-                t_id = str(t_item["id"])
-                for link in links_data:
-                    supabase.table("task_links").insert({"task_id": t_id, "title": link["title"], "url": link["url"]}).execute()
-                supabase.table("task_updates").insert({
-                    "task_id": t_id,
-                    "user_id": creator.id,
-                    "user_name": creator.name,
-                    "update_type": "COMMENT",
-                    "comment": f"Task created and assigned to {req.assigned_to_name}."
-                }).execute()
-
-                return Task(
-                    id=t_id,
-                    title=t_item["title"],
-                    description=t_item.get("description", ""),
-                    assigned_by_id=str(t_item["assigned_by_id"]),
-                    assigned_by_name=t_item["assigned_by_name"],
-                    assigned_to_id=str(t_item["assigned_to_id"]),
-                    assigned_to_name=t_item["assigned_to_name"],
-                    priority=TaskPriority(t_item["priority"]),
-                    status=TaskStatus.NEW,
-                    start_date=t_item.get("start_date"),
-                    due_date=t_item.get("due_date"),
-                    is_hidden=t_item.get("is_hidden", False),
-                    links=[TaskLink(title=l["title"], url=l["url"]) for l in links_data],
-                    updates=[TaskUpdate(task_id=t_id, user_id=creator.id, user_name=creator.name, update_type="COMMENT", comment=f"Task created and assigned to {req.assigned_to_name}.")]
-                )
-        except Exception:
-            pass
-
-        t_id = str(uuid.uuid4())
-        new_task = Task(
-            id=t_id,
-            title=req.title,
-            description=req.description or "",
-            assigned_by_id=creator.id,
-            assigned_by_name=creator.name,
-            assigned_to_id=req.assigned_to_id,
-            assigned_to_name=req.assigned_to_name,
-            priority=req.priority,
-            status=TaskStatus.NEW,
-            start_date=req.start_date,
-            due_date=req.due_date,
-            is_hidden=req.is_hidden,
-            links=[TaskLink(title=l["title"], url=l["url"]) for l in links_data],
-            updates=[TaskUpdate(task_id=t_id, user_id=creator.id, user_name=creator.name, update_type="COMMENT", comment=f"Task created and assigned to {req.assigned_to_name}.")]
-        )
-        self.local_tasks.insert(0, new_task)
-        return new_task
 
     def update_task_status(
         self,

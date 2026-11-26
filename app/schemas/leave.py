@@ -4,7 +4,7 @@ from uuid import UUID
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 LeaveType = Literal['casual', 'sick', 'emergency', 'wfh', 'half_day']
-Status = Literal['pending', 'approved', 'rejected']
+Status = Literal['pending', 'approved', 'rejected', 'cancelled']
 
 
 class RequestCreate(BaseModel):
@@ -49,4 +49,4 @@ class Decision(BaseModel):
 
 
 class PolicyUpdate(BaseModel):
-    minimum_notice_minutes: int = Field(ge=0)
+    minimum_notice_minutes: int = Field(ge=0, multiple_of=60)

@@ -6,9 +6,10 @@ import app.models  # noqa: F401
 
 config = context.config
 target_metadata = Base.metadata
-url = get_settings().migration_database_url
+settings = get_settings()
+url = settings.database_url
 if not url:
-    raise RuntimeError('MIGRATION_DATABASE_URL is required')
+    raise RuntimeError('DATABASE_URL is required for migrations')
 url = url.replace('postgresql://', 'postgresql+psycopg://', 1)
 
 if context.is_offline_mode():

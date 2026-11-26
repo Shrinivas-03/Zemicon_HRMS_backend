@@ -1,16 +1,18 @@
 from functools import lru_cache
+from pydantic import Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
 class Settings(BaseSettings):
     model_config = SettingsConfigDict(env_file='.env', extra='ignore')
-    database_url: str = ''
-    migration_database_url: str = ''
-    supabase_url: str = ''
-    supabase_publishable_key: str = ''
+    database_url: str = Field(default='', repr=False)
+    auth_secret_key: str = Field(default='', repr=False)
     frontend_origin: str = 'http://localhost:3000'
     app_timezone: str = 'Asia/Kolkata'
-
+    resend_api_key: str = Field(default='', repr=False)
+    resend_from_email: str = 'nexus@zemicon.in'
+    supabase_mom_bucket: str = 'mom-attachments'
+    mom_attachment_max_bytes: int = 10 * 1024 * 1024
 
 @lru_cache
 def get_settings() -> Settings:
