@@ -1,6 +1,6 @@
 from functools import lru_cache
 from sqlalchemy import create_engine
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, sessionmaker
 from app.core.config import get_settings
 
 
@@ -10,6 +10,10 @@ def get_engine():
     if not url:
         raise RuntimeError('DATABASE_URL is not configured')
     return create_engine(url.replace('postgresql://', 'postgresql+psycopg://', 1), pool_pre_ping=True)
+
+
+def SessionLocal():
+    return Session(get_engine())
 
 
 def get_db():

@@ -1,3 +1,5 @@
+import asyncio
+from contextlib import asynccontextmanager
 from fastapi import FastAPI, HTTPException, Depends, Request
 from fastapi.middleware.cors import CORSMiddleware
 from typing import List
@@ -17,8 +19,22 @@ from app.core.config import get_settings
 from app.db.session import get_db
 from app.schemas.meetings import ActionPointTaskCreate
 from app.services.tasks import create_task_from_action_point, create_workspace_task
+from app.services.scheduler import task_reminder_scheduler_loop, process_task_reminders
 
-app = FastAPI(title="Zemicon Workspace API", version="0.1.0")
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    # Start the daily 9 AM task reminder background worker
+    reminder_task = asyncio.create_task(task_reminder_scheduler_loop())
+    yield
+    reminder_task.cancel()
+    try:
+        await reminder_task
+    except asyncio.CancelledError:
+        pass
+
+
+app = FastAPI(title="Zemicon Workspace API", version="0.1.0", lifespan=lifespan)
 
 app.add_middleware(
     CORSMiddleware,
@@ -34,6 +50,17 @@ app.include_router(access_router, prefix="/api/v1")
 app.include_router(auth_router, prefix="/api/v1")
 app.include_router(meetings_router, prefix="/api/v1")
 app.include_router(notifications_router, prefix="/api/v1")
+
+
+@app.post("/api/v1/tasks/trigger-reminders")
+def trigger_task_reminders_now(
+    principal: Principal = Depends(require_lead_or_admin),
+    db: Session = Depends(get_db),
+):
+    """Admin / Lead endpoint to manually trigger the daily reminder & overdue alert checks immediately."""
+    stats = process_task_reminders(db)
+    return {"status": "ok", "details": stats}
+
 
 
 def get_current_user(principal: Principal = Depends(get_principal)) -> UserProfile:

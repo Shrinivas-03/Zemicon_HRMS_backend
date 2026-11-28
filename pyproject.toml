@@ -3,10 +3,11 @@ name = "zemicon-workspace-api"
 version = "0.1.0"
 description = "FastAPI backend for Zemicon Workspace"
 readme = "README.md"
-requires-python = ">=3.12"
+requires-python = ">=3.11"
 dependencies = [
     "alembic>=1.20.1",
     "fastapi[standard]>=0.165.0",
+    "python-multipart>=0.0.12",
     "httpx>=0.28.1",
     "psycopg[binary]>=3,<4",
     "python-dotenv>=1,<2",
@@ -16,6 +17,9 @@ dependencies = [
     "supabase>=2,<3",
     "argon2-cffi>=25.1.0",
 ]
+
+[tool.setuptools.packages.find]
+include = ["app*"]
 
 [dependency-groups]
 dev = [
