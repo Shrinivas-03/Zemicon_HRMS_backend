@@ -14,6 +14,7 @@ from app.api.v1.access import router as access_router
 from app.api.v1.auth import router as auth_router
 from app.api.v1.meetings import router as meetings_router
 from app.api.v1.notifications import router as notifications_router
+from app.api.v1.dashboard import router as dashboard_router
 from app.api.dependencies import Principal, get_principal, require_lead_or_admin
 from app.core.config import get_settings
 from app.db.session import get_db
@@ -50,6 +51,7 @@ app.include_router(access_router, prefix="/api/v1")
 app.include_router(auth_router, prefix="/api/v1")
 app.include_router(meetings_router, prefix="/api/v1")
 app.include_router(notifications_router, prefix="/api/v1")
+app.include_router(dashboard_router, prefix="/api/v1")
 
 
 @app.post("/api/v1/tasks/trigger-reminders")

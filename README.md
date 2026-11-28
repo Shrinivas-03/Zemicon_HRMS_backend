@@ -50,6 +50,7 @@ The API runs at `http://127.0.0.1:8000`. Health: `/health`; Swagger UI: `/docs`.
 - `/api/v1/leave` provides leave policies, requests, summaries, and lead decisions. Leave access uses the same local bearer token and database-backed roles.
 - `/api/v1/notifications` provides a per-user notification feed and read-state controls. Approved leave decisions notify active workspace users without including leave reasons or other sensitive details.
 - `/api/v1/meetings` provides MoM list, detail, draft, publish, archive, and private attachment operations. Hidden MoMs are filtered in database queries according to creator, attendee, Lead, and Admin access.
+- `/api/v1/dashboard/summary` returns role-scoped employee, team, leave, task, and meeting counts for the dashboards.
 - `/api/v1/tasks/from-action-point/{action_point_id}` creates and links a task transactionally; it uses the shared task creation service and assignment notification flow.
 - `/api/v1/tasks` continues to provide the existing task API.
 
