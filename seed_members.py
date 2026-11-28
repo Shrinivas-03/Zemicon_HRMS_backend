@@ -79,28 +79,47 @@ def seed():
         # Ensure Roles exist
         roles = {r.name.lower(): r for r in db.scalars(select(Role)).all()}
 
+        # Get existing employee codes and profiles
+        existing_profiles = db.scalars(select(Profile)).all()
+        used_codes = {p.employee_code for p in existing_profiles if p.employee_code}
+
+        # Helper to generate a unique employee code
+        code_counter = 100
+        def get_unique_code(preferred: str) -> str:
+            nonlocal code_counter
+            if preferred not in used_codes:
+                used_codes.add(preferred)
+                return preferred
+            while f"EMP-{code_counter:03d}" in used_codes:
+                code_counter += 1
+            generated = f"EMP-{code_counter:03d}"
+            used_codes.add(generated)
+            code_counter += 1
+            return generated
+
         for item in EMPLOYEE_DATA:
             email = item["email"].strip().lower()
             profile = db.scalar(select(Profile).where(Profile.email == email))
 
             if not profile:
+                emp_code = get_unique_code(item["employee_code"])
                 profile = Profile(
                     id=uuid4(),
                     name=item["name"],
                     email=email,
-                    employee_code=item["employee_code"],
+                    employee_code=emp_code,
                     department=item["department"],
                     is_active=True,
                 )
                 db.add(profile)
                 db.flush()
-                print(f"[CREATED] {profile.name} ({profile.email})")
+                print(f"[CREATED] {profile.name} ({profile.email}) - Code: {emp_code}")
             else:
                 profile.name = item["name"]
                 profile.department = item["department"]
                 profile.is_active = True
                 db.flush()
-                print(f"[EXISTS] {profile.name} ({profile.email})")
+                print(f"[EXISTS] {profile.name} ({profile.email}) - Code: {profile.employee_code}")
 
             # Assign Role
             target_role_name = item["role"].lower()
