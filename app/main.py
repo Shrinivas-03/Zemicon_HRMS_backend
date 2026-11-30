@@ -3,8 +3,9 @@ from contextlib import asynccontextmanager
 from fastapi import FastAPI, HTTPException, Depends, Request
 from fastapi.middleware.cors import CORSMiddleware
 from typing import List
-from datetime import datetime, date
+from datetime import datetime, date, timedelta, timezone
 from uuid import UUID
+from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from app.schemas.tasks import Task, TaskCreateRequest, TaskStatusChangeRequest, TaskCommentRequest, TaskStatus, UserProfile, UserRole
@@ -16,12 +17,14 @@ from app.api.v1.meetings import router as meetings_router
 from app.api.v1.notifications import router as notifications_router
 from app.api.v1.dashboard import router as dashboard_router
 from app.api.v1.attendance import router as attendance_router
-from app.api.dependencies import Principal, get_principal, require_lead_or_admin
+from app.api.v1.reports import router as reports_router
+from app.api.dependencies import Principal, get_principal, require_admin, require_lead_or_admin
 from app.core.config import get_settings
 from app.db.session import get_db
 from app.schemas.meetings import ActionPointTaskCreate
 from app.services.tasks import create_task_from_action_point, create_workspace_task
 from app.services.scheduler import task_reminder_scheduler_loop, process_task_reminders, attendance_finalization_scheduler_loop
+from app.models import AuditLog, Profile, Role, TeamMembership, UserRole
 
 
 @asynccontextmanager
@@ -57,15 +60,45 @@ app.include_router(meetings_router, prefix="/api/v1")
 app.include_router(notifications_router, prefix="/api/v1")
 app.include_router(dashboard_router, prefix="/api/v1")
 app.include_router(attendance_router, prefix="/api/v1")
+app.include_router(reports_router, prefix="/api/v1")
 
 
 @app.post("/api/v1/tasks/trigger-reminders")
 def trigger_task_reminders_now(
-    principal: Principal = Depends(require_lead_or_admin),
+    principal: Principal = Depends(require_admin),
     db: Session = Depends(get_db),
 ):
-    """Admin / Lead endpoint to manually trigger the daily reminder & overdue alert checks immediately."""
+    """Allow one workspace-wide manual reminder run every 15 minutes."""
+    admin_ids = select(UserRole.user_id).join(Role, Role.id == UserRole.role_id).where(
+        func.lower(Role.name) == "admin"
+    )
+    db.scalars(
+        select(Profile.id).where(Profile.id.in_(admin_ids)).order_by(Profile.id).with_for_update()
+    ).all()
+
+    now = datetime.now(timezone.utc)
+    cooldown_since = now - timedelta(minutes=15)
+    recent_run = db.scalar(
+        select(AuditLog.id).where(
+            AuditLog.action == "task_reminder_manual_trigger",
+            AuditLog.created_at >= cooldown_since,
+        ).limit(1)
+    )
+    if recent_run:
+        raise HTTPException(429, "A workspace reminder run was triggered recently. Try again in 15 minutes.")
+
+    audit = AuditLog(
+        actor_id=principal.id,
+        action="task_reminder_manual_trigger",
+        record_type="task_reminder_run",
+        record_id=None,
+        details={"status": "started"},
+    )
+    db.add(audit)
+    db.flush()
     stats = process_task_reminders(db)
+    audit.details = {"status": "completed", **stats}
+    db.commit()
     return {"status": "ok", "details": stats}
 
 
@@ -74,6 +107,25 @@ def get_current_user(principal: Principal = Depends(get_principal)) -> UserProfi
     # Convert authenticated, database-backed roles for the legacy task store.
     role = UserRole.ADMIN if 'Admin' in principal.roles else UserRole.LEAD if 'Lead' in principal.roles else UserRole.EMPLOYEE
     return UserProfile(id=str(principal.id), name=principal.name, email=principal.email, role=role)
+
+
+def _can_change_task(task: Task, principal: Principal, db: Session) -> bool:
+    if "Admin" in principal.roles or task.assigned_to_id == str(principal.id):
+        return True
+    if "Lead" not in principal.roles:
+        return False
+    if task.assigned_by_id == str(principal.id):
+        return True
+    try:
+        assignee_id = UUID(task.assigned_to_id)
+    except ValueError:
+        return False
+    return bool(db.scalar(
+        select(TeamMembership.user_id).where(
+            TeamMembership.user_id == assignee_id,
+            TeamMembership.team_id.in_(principal.lead_team_ids),
+        ).limit(1)
+    ))
 
 
 @app.get("/health")
@@ -178,7 +230,7 @@ async def tasks_summary(
 def create_task(
     req: TaskCreateRequest,
     request: Request,
-    principal: Principal = Depends(get_principal),
+    principal: Principal = Depends(require_lead_or_admin),
     db: Session = Depends(get_db),
 ):
     return create_workspace_task(db, req, principal, request)
@@ -210,11 +262,15 @@ async def get_task_details(
 async def update_status(
     task_id: str,
     req: TaskStatusChangeRequest,
-    current_user: UserProfile = Depends(get_current_user),
+    principal: Principal = Depends(get_principal),
+    db: Session = Depends(get_db),
 ):
+    current_user = get_current_user(principal)
     task = store.get_task_by_id(task_id, current_user.id, current_user.role)
     if not task:
         raise HTTPException(status_code=404, detail="Task not found or access restricted")
+    if not _can_change_task(task, principal, db):
+        raise HTTPException(status_code=403, detail="You cannot change this task's status")
 
     if req.status == TaskStatus.DONE:
         if not req.completion_note or not req.completion_note.strip():

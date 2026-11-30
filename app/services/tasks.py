@@ -1,12 +1,12 @@
 from __future__ import annotations
 
 import logging
-from datetime import date, datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from urllib.parse import urlparse
 from uuid import UUID
 
 from fastapi import HTTPException, Request
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from app.api.dependencies import Principal
@@ -19,12 +19,43 @@ from app.models import (
     TaskLinkRecord,
     TaskRecord,
     TaskUpdateRecord,
+    TeamMembership,
 )
 from app.schemas.meetings import ActionPointTaskCreate
 from app.schemas.tasks import Task, TaskCreateRequest, TaskLink, TaskPriority, TaskStatus, TaskUpdate
 from app.services.email import send_task_assignment_email
 
 logger = logging.getLogger(__name__)
+
+
+def _enforce_task_creation_limit(db: Session, principal: Principal) -> None:
+    since = datetime.now(timezone.utc) - timedelta(hours=1)
+    created_count = db.scalar(
+        select(func.count(AuditLog.id)).where(
+            AuditLog.actor_id == principal.id,
+            AuditLog.action.in_(("task_created", "mom_action_point_task_created")),
+            AuditLog.created_at >= since,
+        )
+    ) or 0
+    if created_count >= 20:
+        raise HTTPException(429, "Task creation limit reached. Try again later.")
+
+
+def _ensure_assignee_scope(db: Session, principal: Principal, assignee: Profile) -> None:
+    if "Admin" in principal.roles or assignee.id == principal.id:
+        return
+
+    if "Lead" in principal.roles and principal.lead_team_ids:
+        is_team_member = db.scalar(
+            select(TeamMembership.user_id).where(
+                TeamMembership.user_id == assignee.id,
+                TeamMembership.team_id.in_(principal.lead_team_ids),
+            ).limit(1)
+        )
+        if is_team_member:
+            return
+
+    raise HTTPException(403, "You can assign tasks only to yourself or members of your teams")
 
 
 def _active_creator(db: Session, principal: Principal) -> Profile:
@@ -159,14 +190,18 @@ def _commit_and_notify(db: Session, notification: NotificationRecord, assignee: 
 
 def create_workspace_task(db: Session, data: TaskCreateRequest, principal: Principal,
                           request: Request) -> Task:
+    if not ({'Lead', 'Admin'} & principal.roles):
+        raise HTTPException(403, 'Lead or Admin role required')
     if not data.title.strip():
         raise HTTPException(400, 'Title cannot be empty')
+    _enforce_task_creation_limit(db, principal)
     creator = _active_creator(db, principal)
     try:
         assignee_id = UUID(data.assigned_to_id)
     except ValueError:
         raise HTTPException(422, 'Choose a valid task assignee') from None
     assignee = _active_assignee(db, assignee_id)
+    _ensure_assignee_scope(db, principal, assignee)
     start_date = _parse_date(data.start_date, 'Start date')
     due_date = _parse_date(data.due_date, 'Due date')
     if start_date and due_date and due_date < start_date:
@@ -214,6 +249,8 @@ def create_task_from_action_point(
     if not ({'Lead', 'Admin'} & principal.roles):
         raise HTTPException(403, 'Lead or Admin role required')
 
+    _enforce_task_creation_limit(db, principal)
+
     point = db.scalar(select(ActionPoint).where(ActionPoint.id == action_point_id).with_for_update())
     if point is None:
         raise HTTPException(404, 'Action point not found')
@@ -225,6 +262,7 @@ def create_task_from_action_point(
 
     creator = _active_creator(db, principal)
     assignee = _active_assignee(db, data.assigned_to_id)
+    _ensure_assignee_scope(db, principal, assignee)
     start_date = data.start_date or datetime.now(timezone.utc).date()
     task, update, links, notification = _create_task_rows(
         db,

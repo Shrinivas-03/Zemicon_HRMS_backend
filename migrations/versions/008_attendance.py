@@ -1,7 +1,4 @@
-"""Register attendance_entries and attendance_daily_summaries tables with Alembic.
-
-These tables were already created by the initial SQL migration (supabase_all_tables_migration.sql).
-This migration only adds missing columns/indexes and ensures Alembic tracks revision 008.
+"""Ensure attendance tables exist and add their supporting columns and indexes.
 
 Revision ID: 008_attendance
 Revises: 007_mom_status_constraints
@@ -22,6 +19,7 @@ Actual schema (from supabase_all_tables_migration.sql):
 """
 from alembic import op
 import sqlalchemy as sa
+from sqlalchemy.dialects import postgresql
 
 revision = '008_attendance'
 down_revision = '007_mom_status_constraints'
@@ -31,17 +29,59 @@ depends_on = None
 
 def upgrade():
     conn = op.get_bind()
+    inspector = sa.inspect(conn)
 
-    # Tables already exist from the SQL seed migration.
-    # Add any missing columns that our service layer expects.
+    # Some installations were initialized from the SQL seed and already have
+    # these tables. The documented Alembic setup does not create them, so create
+    # either table only when it is absent and then apply the same additive
+    # column/index updates to both paths.
+    if not inspector.has_table('attendance_entries', schema='public'):
+        op.create_table(
+            'attendance_entries',
+            sa.Column('id', postgresql.UUID(as_uuid=True), nullable=False,
+                      server_default=sa.text('gen_random_uuid()')),
+            sa.Column('user_id', postgresql.UUID(as_uuid=True), nullable=False),
+            sa.Column('date', sa.Date(), nullable=False),
+            sa.Column('entry_time', sa.DateTime(timezone=True), nullable=False),
+            sa.Column('exit_time', sa.DateTime(timezone=True), nullable=True),
+            sa.Column('working_hours', sa.Numeric(4, 2), nullable=True),
+            sa.Column('timezone', sa.Text(), nullable=False, server_default='Asia/Kolkata'),
+            sa.Column('created_at', sa.DateTime(timezone=True), nullable=False,
+                      server_default=sa.func.now()),
+            sa.Column('is_short_day', sa.Boolean(), nullable=False, server_default=sa.false()),
+            sa.ForeignKeyConstraint(['user_id'], ['public.profiles.id'], ondelete='CASCADE'),
+            sa.PrimaryKeyConstraint('id'),
+            sa.UniqueConstraint('user_id', 'date', name='uq_attendance_entries_user_date'),
+            schema='public',
+        )
 
-    # attendance_entries: add is_short_day if not present
+    if not inspector.has_table('attendance_daily_summaries', schema='public'):
+        op.create_table(
+            'attendance_daily_summaries',
+            sa.Column('id', postgresql.UUID(as_uuid=True), nullable=False,
+                      server_default=sa.text('gen_random_uuid()')),
+            sa.Column('user_id', postgresql.UUID(as_uuid=True), nullable=False),
+            sa.Column('date', sa.Date(), nullable=False),
+            sa.Column('total_hours', sa.Numeric(4, 2), nullable=False, server_default='0'),
+            sa.Column('is_short_hours', sa.Boolean(), nullable=False, server_default=sa.false()),
+            sa.Column('consecutive_short_days_count', sa.Integer(), nullable=False, server_default='0'),
+            sa.Column('leave_status', sa.Text(), nullable=True),
+            sa.Column('finalized_at', sa.DateTime(timezone=True), nullable=False,
+                      server_default=sa.func.now()),
+            sa.Column('alert_sent', sa.Boolean(), nullable=False, server_default=sa.false()),
+            sa.ForeignKeyConstraint(['user_id'], ['public.profiles.id'], ondelete='CASCADE'),
+            sa.PrimaryKeyConstraint('id'),
+            sa.UniqueConstraint('user_id', 'date', name='uq_attendance_summaries_user_date'),
+            schema='public',
+        )
+
+    # Preserve compatibility with existing SQL-seeded tables that predate
+    # these columns.
     conn.execute(sa.text("""
         ALTER TABLE public.attendance_entries
         ADD COLUMN IF NOT EXISTS is_short_day BOOLEAN NOT NULL DEFAULT FALSE
     """))
 
-    # attendance_daily_summaries: add alert_sent if not present
     conn.execute(sa.text("""
         ALTER TABLE public.attendance_daily_summaries
         ADD COLUMN IF NOT EXISTS alert_sent BOOLEAN NOT NULL DEFAULT FALSE

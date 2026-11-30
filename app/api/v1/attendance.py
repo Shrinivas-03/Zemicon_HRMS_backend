@@ -3,7 +3,7 @@ from __future__ import annotations
 from datetime import date, timedelta
 from typing import Optional
 
-from fastapi import APIRouter, Depends, Query
+from fastapi import APIRouter, Depends, HTTPException, Query
 from sqlalchemy.orm import Session
 
 from app.api.dependencies import (
@@ -117,14 +117,16 @@ def get_organization_attendance(
 @router.post("/finalize")
 def trigger_daily_finalization(
     target_date: Optional[date] = Query(default=None),
-    user: Principal = Depends(require_lead_or_admin),
+    user: Principal = Depends(require_admin),
     db: Session = Depends(get_db),
 ):
     """
     Finalize daily attendance records, calculate working hours, update analytics,
     and evaluate consecutive short-hours alert rule (<9h on 2 consecutive working days).
     """
-    if target_date is None:
-        target_date = get_current_date()
+    today = get_current_date()
+    if target_date is not None and target_date != today:
+        raise HTTPException(422, "Manual finalization is limited to today")
+    target_date = today
 
     return finalize_daily_attendance(db, target_date)

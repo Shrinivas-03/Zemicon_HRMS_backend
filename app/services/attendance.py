@@ -38,6 +38,35 @@ def get_current_time(tz_name: str | None = None) -> datetime:
     return datetime.now(tz)
 
 
+def _local_day_bounds(target_date: date, tz_name: str | None = None) -> tuple[datetime, datetime]:
+    tz = ZoneInfo(tz_name or get_settings().app_timezone or "Asia/Kolkata")
+    start = datetime.combine(target_date, time.min, tzinfo=tz)
+    end = start + timedelta(days=1)
+    return start.astimezone(timezone.utc), end.astimezone(timezone.utc)
+
+
+def _full_day_leave_ids(
+    db: Session,
+    employee_ids: list[UUID],
+    target_date: date,
+    tz_name: str | None = None,
+) -> set[UUID]:
+    """Return employees with approved full-day leave overlapping the local calendar day."""
+    if not employee_ids:
+        return set()
+    start_at, end_at = _local_day_bounds(target_date, tz_name)
+    return set(db.scalars(
+        select(LeaveRequest.employee_id).where(
+            LeaveRequest.employee_id.in_(employee_ids),
+            LeaveRequest.status == "approved",
+            LeaveRequest.leave_type != "wfh",
+            LeaveRequest.duration_days >= 1,
+            LeaveRequest.start_at < end_at,
+            LeaveRequest.end_at > start_at,
+        )
+    ).all())
+
+
 def _find_leads_for_employee(db: Session, employee_id: UUID) -> list[Profile]:
     """Find responsible team lead(s) for an employee, or workspace admins if no lead found."""
     team_ids = db.scalars(
@@ -190,6 +219,9 @@ def record_exit(db: Session, user_id: UUID, tz_name: str | None = None) -> dict:
         now_utc,
         hours,
     )
+    # Recompute only this employee's summary. A clock-out must never use a
+    # per-user action to finalize every employee in the organization.
+    finalize_daily_attendance(db, today, tz_str, employee_ids=[user_id])
     return get_today_attendance(db, user_id, tz_str)
 
 
@@ -305,6 +337,8 @@ def get_team_attendance_overview(
         )
     ).all()
     summary_map = {s.user_id: s for s in summaries}
+    leave_ids = _full_day_leave_ids(db, member_ids, target_date, tz_name)
+    is_weekend = target_date.weekday() in (5, 6)
 
     items = []
     clocked_in_count = 0
@@ -316,7 +350,11 @@ def get_team_attendance_overview(
         s = summary_map.get(m.id)
         hours = float(e.working_hours) if (e and e.working_hours) else 0.0
 
-        if e and e.entry_time and not e.exit_time:
+        if m.id in leave_ids:
+            status = "On Approved Leave"
+        elif is_weekend:
+            status = "Weekend"
+        elif e and e.entry_time and not e.exit_time:
             clocked_in_count += 1
             status = "Clocked In"
         elif e and e.exit_time:
@@ -336,13 +374,14 @@ def get_team_attendance_overview(
             "entry_time": e.entry_time.isoformat() if (e and e.entry_time) else None,
             "exit_time": e.exit_time.isoformat() if (e and e.exit_time) else None,
             "working_hours": hours,
-            "is_short_hours": bool(s and s.is_short_hours) or (hours < float(NORMAL_HOURS_REQUIREMENT) and e is not None and e.exit_time is not None),
+            "is_short_hours": False if m.id in leave_ids or is_weekend else bool(s and s.is_short_hours) or (hours < float(NORMAL_HOURS_REQUIREMENT) and e is not None and e.exit_time is not None),
             "consecutive_short_days": s.consecutive_short_days_count if s else 0,
         })
 
     return {
         "date": target_date.isoformat(),
         "total_team_members": len(members),
+        "eligible_team_members": max(len(members) - len(leave_ids), 0) if not is_weekend else 0,
         "clocked_in_count": clocked_in_count,
         "completed_count": completed_count,
         "short_hours_count": short_hours_count,
@@ -376,6 +415,8 @@ def get_organization_attendance_overview(
         )
     ).all()
     summary_map = {s.user_id: s for s in summaries}
+    leave_ids = _full_day_leave_ids(db, employee_ids, target_date, tz_name)
+    is_weekend = target_date.weekday() in (5, 6)
 
     items = []
     clocked_in_count = 0
@@ -389,7 +430,11 @@ def get_organization_attendance_overview(
         hours = float(e.working_hours) if (e and e.working_hours) else 0.0
         total_hours_sum += hours
 
-        if e and e.entry_time and not e.exit_time:
+        if emp.id in leave_ids:
+            status = "On Approved Leave"
+        elif is_weekend:
+            status = "Weekend"
+        elif e and e.entry_time and not e.exit_time:
             clocked_in_count += 1
             status = "Clocked In"
         elif e and e.exit_time:
@@ -410,15 +455,17 @@ def get_organization_attendance_overview(
             "entry_time": e.entry_time.isoformat() if (e and e.entry_time) else None,
             "exit_time": e.exit_time.isoformat() if (e and e.exit_time) else None,
             "working_hours": hours,
-            "is_short_hours": bool(s and s.is_short_hours) or (hours < float(NORMAL_HOURS_REQUIREMENT) and e is not None and e.exit_time is not None),
+            "is_short_hours": False if emp.id in leave_ids or is_weekend else bool(s and s.is_short_hours) or (hours < float(NORMAL_HOURS_REQUIREMENT) and e is not None and e.exit_time is not None),
             "consecutive_short_days": s.consecutive_short_days_count if s else 0,
         })
 
-    presence_rate = round((clocked_in_count + completed_count) / max(len(employees), 1) * 100, 1)
+    eligible_count = max(len(employees) - len(leave_ids), 0) if not is_weekend else 0
+    presence_rate = round((clocked_in_count + completed_count) / eligible_count * 100, 1) if eligible_count else 0.0
 
     return {
         "date": target_date.isoformat(),
         "total_employees": len(employees),
+        "eligible_employee_count": eligible_count,
         "present_count": clocked_in_count + completed_count,
         "presence_rate_percent": presence_rate,
         "clocked_in_count": clocked_in_count,
@@ -433,6 +480,7 @@ def finalize_daily_attendance(
     db: Session,
     target_date: date | None = None,
     tz_name: str | None = None,
+    employee_ids: list[UUID] | None = None,
 ) -> dict:
     """
     Finalize daily attendance records and evaluate Section 4.2 consecutive short-hours alert rule:
@@ -443,40 +491,51 @@ def finalize_daily_attendance(
     if target_date is None:
         target_date = get_current_date(tz_name)
 
-    is_weekend = target_date.weekday() in (5, 6)  # 5=Saturday, 6=Sunday
-
-    active_employees = db.scalars(
-        select(Profile).where(Profile.is_active.is_(True))
+    is_weekend = target_date.weekday() in (5, 6)
+    employee_query = select(Profile).where(Profile.is_active.is_(True))
+    if employee_ids is not None:
+        if not employee_ids:
+            return {
+                "date": target_date.isoformat(),
+                "employees_processed": 0,
+                "short_hours_detected": 0,
+                "alerts_generated": 0,
+            }
+        employee_query = employee_query.where(Profile.id.in_(employee_ids))
+    active_employees = db.scalars(employee_query).all()
+    active_employee_ids = [employee.id for employee in active_employees]
+    leave_ids = _full_day_leave_ids(db, active_employee_ids, target_date, tz_name)
+    entries = db.scalars(
+        select(AttendanceEntry).where(
+            AttendanceEntry.user_id.in_(active_employee_ids),
+            AttendanceEntry.date == target_date,
+        )
     ).all()
+    entry_by_user = {entry.user_id: entry for entry in entries}
+    summaries = db.scalars(
+        select(AttendanceDailySummary).where(
+            AttendanceDailySummary.user_id.in_(active_employee_ids),
+            AttendanceDailySummary.date == target_date,
+        )
+    ).all()
+    summary_by_user = {summary.user_id: summary for summary in summaries}
 
     processed_count = 0
     short_hours_detected = 0
     alerts_generated = 0
 
     for emp in active_employees:
-        # Check approved full-day leave
-        start_bound = datetime.combine(target_date, time.max, timezone.utc)
-        end_bound = datetime.combine(target_date, time.min, timezone.utc)
-        approved_leave = db.scalar(
-            select(LeaveRequest).where(
-                LeaveRequest.employee_id == emp.id,
-                LeaveRequest.status.in_(("approved", "Approved")),
-                LeaveRequest.leave_type != "wfh",
-                LeaveRequest.start_at <= start_bound,
-                LeaveRequest.end_at >= end_bound,
-            )
-        )
+        existing_summary = summary_by_user.get(emp.id)
 
-        existing_summary = db.scalar(
-            select(AttendanceDailySummary).where(
-                AttendanceDailySummary.user_id == emp.id,
-                AttendanceDailySummary.date == target_date,
-            )
-        )
-
-        if is_weekend:
-            # Weekend is not counted as a short working day and does not break sequence
-            if not existing_summary:
+        if is_weekend or emp.id in leave_ids:
+            leave_status = "Weekend" if is_weekend else "Approved Leave"
+            if existing_summary:
+                existing_summary.total_hours = Decimal("0.00")
+                existing_summary.is_short_hours = False
+                existing_summary.consecutive_short_days_count = 0
+                existing_summary.leave_status = leave_status
+                existing_summary.finalized_at = datetime.now(timezone.utc)
+            else:
                 db.add(AttendanceDailySummary(
                     id=uuid4(),
                     user_id=emp.id,
@@ -484,33 +543,21 @@ def finalize_daily_attendance(
                     total_hours=Decimal("0.00"),
                     is_short_hours=False,
                     consecutive_short_days_count=0,
-                    leave_status="Weekend",
+                    leave_status=leave_status,
                 ))
+            processed_count += 1
             continue
 
-        if approved_leave:
-            # Approved full-day leave is not counted as a short working day
-            if not existing_summary:
-                db.add(AttendanceDailySummary(
-                    id=uuid4(),
-                    user_id=emp.id,
-                    date=target_date,
-                    total_hours=Decimal("0.00"),
-                    is_short_hours=False,
-                    consecutive_short_days_count=0,
-                    leave_status="Approved Leave",
-                ))
+        entry = entry_by_user.get(emp.id)
+
+        # A clocked-in employee has not completed their shift. Leave the day
+        # unfinalized and recalculate it after their clock-out is recorded.
+        if entry and entry.entry_time and entry.exit_time is None:
+            if existing_summary and existing_summary.leave_status is None:
+                db.delete(existing_summary)
             continue
 
-        # Regular working day: evaluate actual hours
-        entry = db.scalar(
-            select(AttendanceEntry).where(
-                AttendanceEntry.user_id == emp.id,
-                AttendanceEntry.date == target_date,
-            )
-        )
-
-        working_hours = entry.working_hours if (entry and entry.working_hours) else Decimal("0.00")
+        working_hours = entry.working_hours if entry and entry.working_hours is not None else Decimal("0.00")
         is_short = working_hours < NORMAL_HOURS_REQUIREMENT
 
         if not is_short:
