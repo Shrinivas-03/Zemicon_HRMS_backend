@@ -6,12 +6,12 @@ import logging
 from uuid import UUID
 from zoneinfo import ZoneInfo
 
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from app.core.config import get_settings
 from app.db.session import SessionLocal
-from app.models import Profile, Role, TaskRecord, TeamMembership, UserRole
+from app.models import Profile, Role, TaskRecord, UserRole
 from app.services.email import (
     send_task_daily_reminder_email,
     send_task_overdue_lead_alert,
@@ -20,40 +20,16 @@ from app.services.email import (
 logger = logging.getLogger(__name__)
 
 
-def _find_leads_for_assignee(db: Session, assignee_id: UUID) -> list[Profile]:
-    """Find leads for the team(s) the assignee belongs to, or workspace Admins if no lead found."""
-    # Find teams where assignee belongs
-    team_ids = db.scalars(
-        select(TeamMembership.team_id).where(TeamMembership.user_id == assignee_id)
+def _find_leads_for_assignee(db: Session, _assignee_id: UUID) -> list[Profile]:
+    """Find all active workspace Leads for organization-wide overdue task alerts."""
+    return db.scalars(
+        select(Profile)
+        .join(UserRole, UserRole.user_id == Profile.id)
+        .join(Role, Role.id == UserRole.role_id)
+        .where(func.lower(Role.name) == 'lead', Profile.is_active.is_(True))
+        .distinct()
+        .order_by(Profile.id)
     ).all()
-
-    leads: dict[UUID, Profile] = {}
-    if team_ids:
-        # Find members in those teams marked as is_lead
-        lead_members = db.scalars(
-            select(Profile)
-            .join(TeamMembership, TeamMembership.user_id == Profile.id)
-            .where(
-                TeamMembership.team_id.in_(team_ids),
-                TeamMembership.is_lead.is_(True),
-                Profile.is_active.is_(True),
-            )
-        ).all()
-        for l in lead_members:
-            leads[l.id] = l
-
-    # If no team lead found, fallback to workspace Admins
-    if not leads:
-        admin_profiles = db.scalars(
-            select(Profile)
-            .join(UserRole, UserRole.user_id == Profile.id)
-            .join(Role, Role.id == UserRole.role_id)
-            .where(Role.name.ilike('Admin'), Profile.is_active.is_(True))
-        ).all()
-        for a in admin_profiles:
-            leads[a.id] = a
-
-    return list(leads.values())
 
 
 def process_task_reminders(db: Session) -> dict[str, int]:

@@ -6,7 +6,7 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 from app.db.session import get_db
 from app.core.security import decode_access_token
-from app.models import Profile, Role, TeamMembership, UserAccount, UserRole
+from app.models import Profile, Role, UserAccount, UserRole
 
 bearer = HTTPBearer(auto_error=False)
 
@@ -62,10 +62,8 @@ def get_principal(identity: AuthIdentity = Depends(get_auth_identity), db: Sessi
     }
     if not roles:
         raise HTTPException(403, 'Role assignment is required')
-    memberships = db.scalars(select(TeamMembership).where(TeamMembership.user_id == user_id)).all()
     return Principal(
-        user_id, roles, {m.team_id for m in memberships},
-        {m.team_id for m in memberships if m.is_lead}, profile.name, profile.email,
+        user_id, roles, set(), set(), profile.name, profile.email,
     )
 
 

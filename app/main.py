@@ -18,13 +18,14 @@ from app.api.v1.notifications import router as notifications_router
 from app.api.v1.dashboard import router as dashboard_router
 from app.api.v1.attendance import router as attendance_router
 from app.api.v1.reports import router as reports_router
+from app.api.v1.daily_updates import router as daily_updates_router
 from app.api.dependencies import Principal, get_principal, require_admin, require_lead_or_admin
 from app.core.config import get_settings
 from app.db.session import get_db
 from app.schemas.meetings import ActionPointTaskCreate
 from app.services.tasks import create_task_from_action_point, create_workspace_task
 from app.services.scheduler import task_reminder_scheduler_loop, process_task_reminders, attendance_finalization_scheduler_loop
-from app.models import AuditLog, Profile, Role, TeamMembership, UserRole
+from app.models import AuditLog, Profile, Role, UserRole
 
 
 @asynccontextmanager
@@ -61,6 +62,7 @@ app.include_router(notifications_router, prefix="/api/v1")
 app.include_router(dashboard_router, prefix="/api/v1")
 app.include_router(attendance_router, prefix="/api/v1")
 app.include_router(reports_router, prefix="/api/v1")
+app.include_router(daily_updates_router, prefix="/api/v1")
 
 
 @app.post("/api/v1/tasks/trigger-reminders")
@@ -109,23 +111,10 @@ def get_current_user(principal: Principal = Depends(get_principal)) -> UserProfi
     return UserProfile(id=str(principal.id), name=principal.name, email=principal.email, role=role)
 
 
-def _can_change_task(task: Task, principal: Principal, db: Session) -> bool:
-    if "Admin" in principal.roles or task.assigned_to_id == str(principal.id):
+def _can_change_task(task: Task, principal: Principal) -> bool:
+    if {'Admin', 'Lead'} & principal.roles:
         return True
-    if "Lead" not in principal.roles:
-        return False
-    if task.assigned_by_id == str(principal.id):
-        return True
-    try:
-        assignee_id = UUID(task.assigned_to_id)
-    except ValueError:
-        return False
-    return bool(db.scalar(
-        select(TeamMembership.user_id).where(
-            TeamMembership.user_id == assignee_id,
-            TeamMembership.team_id.in_(principal.lead_team_ids),
-        ).limit(1)
-    ))
+    return task.assigned_to_id == str(principal.id)
 
 
 @app.get("/health")
@@ -269,7 +258,7 @@ async def update_status(
     task = store.get_task_by_id(task_id, current_user.id, current_user.role)
     if not task:
         raise HTTPException(status_code=404, detail="Task not found or access restricted")
-    if not _can_change_task(task, principal, db):
+    if not _can_change_task(task, principal):
         raise HTTPException(status_code=403, detail="You cannot change this task's status")
 
     if req.status == TaskStatus.DONE:
@@ -289,11 +278,14 @@ async def update_status(
 async def add_task_comment(
     task_id: str,
     req: TaskCommentRequest,
-    current_user: UserProfile = Depends(get_current_user),
+    principal: Principal = Depends(get_principal),
 ):
+    current_user = get_current_user(principal)
     task = store.get_task_by_id(task_id, current_user.id, current_user.role)
     if not task:
         raise HTTPException(status_code=404, detail="Task not found or access restricted")
+    if not _can_change_task(task, principal):
+        raise HTTPException(status_code=403, detail="You cannot comment on this task")
 
     if not req.comment.strip():
         raise HTTPException(status_code=400, detail="Comment cannot be empty")

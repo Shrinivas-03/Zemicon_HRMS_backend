@@ -18,7 +18,6 @@ from app.models import (
     Profile,
     Role,
     TaskRecord,
-    TeamMembership,
     UserRole,
 )
 
@@ -41,14 +40,12 @@ def dashboard_summary(
         today = datetime.now(ZoneInfo("Asia/Kolkata")).date()
 
     employee_count: int | None = None
-    team_member_count: int | None = None
-
-    if view == "admin":
+    if view in {"admin", "lead"}:
         employee_role_users = select(UserRole.user_id).join(Role, Role.id == UserRole.role_id).where(
-            func.lower(Role.name) == "employee"
+            func.lower(Role.name).in_(("employee", "lead"))
         )
         management_role_users = select(UserRole.user_id).join(Role, Role.id == UserRole.role_id).where(
-            func.lower(Role.name).in_(("admin", "lead"))
+            func.lower(Role.name) == "admin"
         )
         employee_count = db.scalar(
             select(func.count(func.distinct(Profile.id))).where(
@@ -57,26 +54,14 @@ def dashboard_summary(
                 Profile.id.not_in(management_role_users),
             )
         ) or 0
+
+    if view == "admin":
         task_scope = true()
         leave_scope = true()
         meeting_scope = true()
     elif view == "lead":
-        team_user_ids = select(TeamMembership.user_id).where(
-            TeamMembership.team_id.in_(user.lead_team_ids)
-        )
-        team_member_count = db.scalar(
-            select(func.count(func.distinct(Profile.id))).where(
-                Profile.is_active.is_(True),
-                Profile.id.in_(team_user_ids),
-                Profile.id != user.id,
-            )
-        ) or 0
-        task_scope = or_(
-            TaskRecord.assigned_to_id.in_(team_user_ids),
-            TaskRecord.assigned_by_id == user.id,
-        )
-        leave_scope = LeaveRequest.team_id.in_(user.lead_team_ids)
-        # Leads can read meetings in the workspace under the existing meeting access rules.
+        task_scope = true()
+        leave_scope = true()
         meeting_scope = true()
     else:
         task_scope = TaskRecord.assigned_to_id == user.id
@@ -117,7 +102,6 @@ def dashboard_summary(
 
     return {
         "employee_count": employee_count,
-        "team_member_count": team_member_count,
         "pending_leave_count": pending_leave_count,
         "active_task_count": active_task_count,
         "overdue_task_count": overdue_task_count,

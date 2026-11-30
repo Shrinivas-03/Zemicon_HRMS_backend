@@ -42,6 +42,8 @@ def clock_in(
     db: Session = Depends(get_db),
 ):
     """Record daily clock-in (Entry). Only 1 entry is permitted per employee per day."""
+    if 'Admin' in user.roles:
+        raise HTTPException(403, 'Admins cannot record personal attendance')
     return record_entry(db, user.id)
 
 
@@ -54,6 +56,8 @@ def clock_out(
     Record daily clock-out (Exit) and calculate daily working time.
     Prevents exit before entry. Only 1 exit is permitted per day.
     """
+    if 'Admin' in user.roles:
+        raise HTTPException(403, 'Admins cannot record personal attendance')
     return record_exit(db, user.id)
 
 
@@ -77,41 +81,31 @@ def get_my_attendance_history(
     return get_employee_attendance_history(db, user.id, start_date, end_date)
 
 
-@router.get("/team")
+@router.get("/team", deprecated=True)
 def get_team_attendance(
     target_date: Optional[date] = Query(default=None),
     user: Principal = Depends(require_lead_or_admin),
     db: Session = Depends(get_db),
 ):
-    """
-    Leads view attendance reports and analytics for their teams.
-    Admins can also view team reports.
-    """
+    """Deprecated compatibility alias for organization-wide employee attendance."""
     if target_date is None:
         target_date = get_current_date()
-
-    team_ids = list(user.lead_team_ids)
-    if not team_ids and "Admin" in user.roles:
-        # Admin can view all teams if not explicitly a lead of a specific team
-        from app.models import Team
-        from sqlalchemy import select
-        all_teams = db.scalars(select(Team.id)).all()
-        team_ids = list(all_teams)
-
-    return get_team_attendance_overview(db, team_ids, target_date)
+    return get_team_attendance_overview(db, None, target_date)
 
 
 @router.get("/organization")
 def get_organization_attendance(
     target_date: Optional[date] = Query(default=None),
-    user: Principal = Depends(require_admin),
+    user: Principal = Depends(require_lead_or_admin),
     db: Session = Depends(get_db),
 ):
-    """Admins view attendance reports and analytics for all employees across the organization."""
+    """Leads and Admins view organization-wide attendance reports and analytics."""
     if target_date is None:
         target_date = get_current_date()
 
-    return get_organization_attendance_overview(db, target_date)
+    return get_organization_attendance_overview(
+        db, target_date, employee_only='Admin' not in user.roles,
+    )
 
 
 @router.post("/finalize")

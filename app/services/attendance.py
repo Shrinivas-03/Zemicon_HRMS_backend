@@ -18,8 +18,6 @@ from app.models import (
     NotificationRecord,
     Profile,
     Role,
-    Team,
-    TeamMembership,
     UserRole,
 )
 
@@ -67,37 +65,16 @@ def _full_day_leave_ids(
     ).all())
 
 
-def _find_leads_for_employee(db: Session, employee_id: UUID) -> list[Profile]:
-    """Find responsible team lead(s) for an employee, or workspace admins if no lead found."""
-    team_ids = db.scalars(
-        select(TeamMembership.team_id).where(TeamMembership.user_id == employee_id)
+def _find_leads_for_employee(db: Session, _employee_id: UUID) -> list[Profile]:
+    """Return all active workspace Leads for organization-wide attendance alerts."""
+    return db.scalars(
+        select(Profile)
+        .join(UserRole, UserRole.user_id == Profile.id)
+        .join(Role, Role.id == UserRole.role_id)
+        .where(func.lower(Role.name) == "lead", Profile.is_active.is_(True))
+        .distinct()
+        .order_by(Profile.id)
     ).all()
-
-    leads: dict[UUID, Profile] = {}
-    if team_ids:
-        lead_members = db.scalars(
-            select(Profile)
-            .join(TeamMembership, TeamMembership.user_id == Profile.id)
-            .where(
-                TeamMembership.team_id.in_(team_ids),
-                TeamMembership.is_lead.is_(True),
-                Profile.is_active.is_(True),
-            )
-        ).all()
-        for l in lead_members:
-            leads[l.id] = l
-
-    if not leads:
-        admin_profiles = db.scalars(
-            select(Profile)
-            .join(UserRole, UserRole.user_id == Profile.id)
-            .join(Role, Role.id == UserRole.role_id)
-            .where(func.lower(Role.name) == "admin", Profile.is_active.is_(True))
-        ).all()
-        for a in admin_profiles:
-            leads[a.id] = a
-
-    return list(leads.values())
 
 
 def get_today_attendance(db: Session, user_id: UUID, tz_name: str | None = None) -> dict:
@@ -306,98 +283,35 @@ def get_employee_attendance_history(
 
 def get_team_attendance_overview(
     db: Session,
-    lead_team_ids: list[UUID],
+    lead_team_ids: list[UUID] | None,
     target_date: date,
     tz_name: str | None = None,
 ) -> dict:
-    """Return attendance reports and analytics for a lead's assigned teams."""
-    members = db.scalars(
-        select(Profile)
-        .join(TeamMembership, TeamMembership.user_id == Profile.id)
-        .where(
-            TeamMembership.team_id.in_(lead_team_ids),
-            Profile.is_active.is_(True),
-        )
-        .distinct()
-    ).all()
-
-    member_ids = [m.id for m in members]
-    entries = db.scalars(
-        select(AttendanceEntry).where(
-            AttendanceEntry.user_id.in_(member_ids),
-            AttendanceEntry.date == target_date,
-        )
-    ).all()
-    entry_map = {e.user_id: e for e in entries}
-
-    summaries = db.scalars(
-        select(AttendanceDailySummary).where(
-            AttendanceDailySummary.user_id.in_(member_ids),
-            AttendanceDailySummary.date == target_date,
-        )
-    ).all()
-    summary_map = {s.user_id: s for s in summaries}
-    leave_ids = _full_day_leave_ids(db, member_ids, target_date, tz_name)
-    is_weekend = target_date.weekday() in (5, 6)
-
-    items = []
-    clocked_in_count = 0
-    completed_count = 0
-    short_hours_count = 0
-
-    for m in members:
-        e = entry_map.get(m.id)
-        s = summary_map.get(m.id)
-        hours = float(e.working_hours) if (e and e.working_hours) else 0.0
-
-        if m.id in leave_ids:
-            status = "On Approved Leave"
-        elif is_weekend:
-            status = "Weekend"
-        elif e and e.entry_time and not e.exit_time:
-            clocked_in_count += 1
-            status = "Clocked In"
-        elif e and e.exit_time:
-            completed_count += 1
-            status = "Completed"
-            if hours < float(NORMAL_HOURS_REQUIREMENT):
-                short_hours_count += 1
-        else:
-            status = "Not Clocked In"
-
-        items.append({
-            "user_id": str(m.id),
-            "name": m.name,
-            "email": m.email,
-            "department": m.department,
-            "status": status,
-            "entry_time": e.entry_time.isoformat() if (e and e.entry_time) else None,
-            "exit_time": e.exit_time.isoformat() if (e and e.exit_time) else None,
-            "working_hours": hours,
-            "is_short_hours": False if m.id in leave_ids or is_weekend else bool(s and s.is_short_hours) or (hours < float(NORMAL_HOURS_REQUIREMENT) and e is not None and e.exit_time is not None),
-            "consecutive_short_days": s.consecutive_short_days_count if s else 0,
-        })
-
-    return {
-        "date": target_date.isoformat(),
-        "total_team_members": len(members),
-        "eligible_team_members": max(len(members) - len(leave_ids), 0) if not is_weekend else 0,
-        "clocked_in_count": clocked_in_count,
-        "completed_count": completed_count,
-        "short_hours_count": short_hours_count,
-        "members": items,
-    }
+    """Deprecated alias for organization attendance; legacy team IDs are ignored."""
+    return get_organization_attendance_overview(db, target_date, tz_name, employee_only=True)
 
 
 def get_organization_attendance_overview(
     db: Session,
     target_date: date,
     tz_name: str | None = None,
+    *,
+    employee_only: bool = False,
 ) -> dict:
-    """Return organization-wide attendance analytics for Admins."""
-    employees = db.scalars(
-        select(Profile).where(Profile.is_active.is_(True)).order_by(Profile.name)
-    ).all()
+    """Return organization-wide attendance analytics, optionally limited to employees."""
+    employee_query = select(Profile).where(Profile.is_active.is_(True))
+    if employee_only:
+        employee_role_users = select(UserRole.user_id).join(Role, Role.id == UserRole.role_id).where(
+            func.lower(Role.name) == "employee"
+        )
+        management_role_users = select(UserRole.user_id).join(Role, Role.id == UserRole.role_id).where(
+            func.lower(Role.name).in_(("admin", "lead"))
+        )
+        employee_query = employee_query.where(
+            Profile.id.in_(employee_role_users),
+            Profile.id.not_in(management_role_users),
+        )
+    employees = db.scalars(employee_query.order_by(Profile.name)).all()
     employee_ids = [e.id for e in employees]
 
     entries = db.scalars(

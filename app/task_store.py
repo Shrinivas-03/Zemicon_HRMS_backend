@@ -1,6 +1,7 @@
 from datetime import datetime
 import uuid
 from typing import List, Optional
+from fastapi import HTTPException
 from app.schemas.tasks import (
     Task, TaskPriority, TaskStatus, TaskLink, TaskUpdate,
     TaskStatusChangeRequest,
@@ -127,9 +128,8 @@ class TaskStore:
                         updates=updates,
                     )
                     tasks.append(t)
-                self.local_tasks = tasks
-        except Exception:
-            tasks = self.local_tasks
+        except Exception as exc:
+            raise HTTPException(503, "Task service is unavailable") from exc
 
         allowed = []
         for task in tasks:
@@ -191,8 +191,8 @@ class TaskStore:
                     f": {status_req.completion_note}" if status_req.completion_note else ""
                 )
             }).execute()
-        except Exception:
-            pass
+        except Exception as exc:
+            raise HTTPException(503, "Task update could not be saved") from exc
 
         update = TaskUpdate(
             task_id=task.id,
@@ -217,8 +217,8 @@ class TaskStore:
                 "update_type": "COMMENT",
                 "comment": comment
             }).execute()
-        except Exception:
-            pass
+        except Exception as exc:
+            raise HTTPException(503, "Task comment could not be saved") from exc
 
         update = TaskUpdate(
             task_id=task.id,

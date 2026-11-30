@@ -19,7 +19,6 @@ from app.models import (
     TaskLinkRecord,
     TaskRecord,
     TaskUpdateRecord,
-    TeamMembership,
 )
 from app.schemas.meetings import ActionPointTaskCreate
 from app.schemas.tasks import Task, TaskCreateRequest, TaskLink, TaskPriority, TaskStatus, TaskUpdate
@@ -39,23 +38,6 @@ def _enforce_task_creation_limit(db: Session, principal: Principal) -> None:
     ) or 0
     if created_count >= 20:
         raise HTTPException(429, "Task creation limit reached. Try again later.")
-
-
-def _ensure_assignee_scope(db: Session, principal: Principal, assignee: Profile) -> None:
-    if "Admin" in principal.roles or assignee.id == principal.id:
-        return
-
-    if "Lead" in principal.roles and principal.lead_team_ids:
-        is_team_member = db.scalar(
-            select(TeamMembership.user_id).where(
-                TeamMembership.user_id == assignee.id,
-                TeamMembership.team_id.in_(principal.lead_team_ids),
-            ).limit(1)
-        )
-        if is_team_member:
-            return
-
-    raise HTTPException(403, "You can assign tasks only to yourself or members of your teams")
 
 
 def _active_creator(db: Session, principal: Principal) -> Profile:
@@ -201,7 +183,6 @@ def create_workspace_task(db: Session, data: TaskCreateRequest, principal: Princ
     except ValueError:
         raise HTTPException(422, 'Choose a valid task assignee') from None
     assignee = _active_assignee(db, assignee_id)
-    _ensure_assignee_scope(db, principal, assignee)
     start_date = _parse_date(data.start_date, 'Start date')
     due_date = _parse_date(data.due_date, 'Due date')
     if start_date and due_date and due_date < start_date:
@@ -262,7 +243,6 @@ def create_task_from_action_point(
 
     creator = _active_creator(db, principal)
     assignee = _active_assignee(db, data.assigned_to_id)
-    _ensure_assignee_scope(db, principal, assignee)
     start_date = data.start_date or datetime.now(timezone.utc).date()
     task, update, links, notification = _create_task_rows(
         db,

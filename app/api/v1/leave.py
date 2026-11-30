@@ -2,12 +2,14 @@ from datetime import datetime, timezone
 from decimal import Decimal
 from typing import Literal
 from uuid import UUID
+from zoneinfo import ZoneInfo
 from fastapi import APIRouter, Depends, HTTPException, Query
-from sqlalchemy import func, select
+from sqlalchemy import func, select, true
 from sqlalchemy.orm import Session
 from app.api.dependencies import Principal, get_principal
+from app.core.config import get_settings
 from app.db.session import get_db
-from app.models import AuditLog, LeavePolicy, LeaveRequest, NotificationRecord, Profile
+from app.models import AuditLog, LeavePolicy, LeaveRequest, NotificationRecord, Profile, Role, UserRole
 from app.schemas.leave import Decision, LeaveType, PolicyUpdate, RequestCreate, RequestOut, Status
 
 router = APIRouter(prefix='/leave', tags=['leave'])
@@ -16,15 +18,68 @@ router = APIRouter(prefix='/leave', tags=['leave'])
 def scope_filter(scope: str, user: Principal):
     if scope == 'mine':
         return LeaveRequest.employee_id == user.id
-    if scope == 'team' and 'Lead' in user.roles:
-        return LeaveRequest.team_id.in_(user.lead_team_ids)
-    if scope == 'organization' and 'Admin' in user.roles:
-        return True
+    if scope in {'team', 'organization'} and ({'Lead', 'Admin'} & user.roles):
+        return true()
     raise HTTPException(403, 'Scope not permitted')
 
 
 def visible(row: LeaveRequest, user: Principal):
-    return row.employee_id == user.id or ('Admin' in user.roles) or ('Lead' in user.roles and row.team_id in user.lead_team_ids)
+    return row.employee_id == user.id or bool({'Admin', 'Lead'} & user.roles)
+
+
+def _leave_decision_notifications(row: LeaveRequest, db: Session) -> list[NotificationRecord]:
+    decision = row.status
+    decision_label = 'approved' if decision == 'approved' else 'rejected'
+    try:
+        tz = ZoneInfo(get_settings().app_timezone)
+    except Exception:
+        tz = timezone.utc
+    start_at = row.start_at if row.start_at.tzinfo else row.start_at.replace(tzinfo=timezone.utc)
+    end_at = row.end_at if row.end_at.tzinfo else row.end_at.replace(tzinfo=timezone.utc)
+    start_date = start_at.astimezone(tz).date().isoformat()
+    end_date = end_at.astimezone(tz).date().isoformat()
+    employee = db.get(Profile, row.employee_id)
+    request_type = 'work-from-home' if row.leave_type == 'wfh' else 'leave'
+
+    notifications = [NotificationRecord(
+        user_id=row.employee_id,
+        event_type=f'leave_request_{decision}',
+        title=f'{request_type.title()} request {decision_label}',
+        message=f'Your {request_type} request from {start_date} to {end_date} was {decision_label}.',
+        link_url='/leave',
+    )]
+
+    if decision == 'approved':
+        coworker_ids = db.scalars(
+            select(Profile.id)
+            .join(UserRole, UserRole.user_id == Profile.id)
+            .join(Role, Role.id == UserRole.role_id)
+            .where(
+                Profile.is_active.is_(True),
+                Profile.id != row.employee_id,
+                func.lower(Role.name) == 'employee',
+            )
+            .distinct()
+            .order_by(Profile.id)
+        ).all()
+        employee_name = employee.name if employee else 'A teammate'
+        is_wfh = row.leave_type == 'wfh'
+        if is_wfh:
+            coworker_message = f'{employee_name} will work remotely from {start_date} to {end_date}.'
+        else:
+            coworker_message = f'{employee_name} will be away from work from {start_date} to {end_date}.'
+        notifications.extend(
+            NotificationRecord(
+                user_id=coworker_id,
+                event_type='wfh_approved' if is_wfh else 'leave_approved',
+                title='Workspace work-from-home update' if is_wfh else 'Workspace leave update',
+                message=coworker_message,
+                link_url='/leave',
+            )
+            for coworker_id in coworker_ids
+        )
+
+    return notifications
 
 
 @router.get('/policies')
@@ -49,8 +104,6 @@ def change_policy(leave_type: LeaveType, data: PolicyUpdate, user: Principal = D
 
 @router.post('/requests', response_model=RequestOut, status_code=201)
 def create_request(data: RequestCreate, user: Principal = Depends(get_principal), db: Session = Depends(get_db)):
-    if data.team_id not in user.team_ids:
-        raise HTTPException(403, 'Team membership required')
     start, end = data.start_at.astimezone(timezone.utc), data.end_at.astimezone(timezone.utc)
     elapsed_minutes = (end - start).total_seconds() / 60
     if elapsed_minutes < 1 or elapsed_minutes != int(elapsed_minutes):
@@ -70,7 +123,7 @@ def create_request(data: RequestCreate, user: Principal = Depends(get_principal)
     now = datetime.now(timezone.utc)
     if policy.minimum_notice_minutes and (start - now).total_seconds() < policy.minimum_notice_minutes * 60:
         raise HTTPException(422, 'Minimum advance notice not met')
-    row = LeaveRequest(employee_id=user.id, team_id=data.team_id, leave_type=data.leave_type, start_at=start, end_at=end, duration_days=Decimal(minutes) / Decimal(480), duration_minutes=minutes, reason=data.reason.strip(), supporting_information=data.supporting_information, status='pending', notice_minutes_at_submission=policy.minimum_notice_minutes)
+    row = LeaveRequest(employee_id=user.id, team_id=None, leave_type=data.leave_type, start_at=start, end_at=end, duration_days=Decimal(minutes) / Decimal(480), duration_minutes=minutes, reason=data.reason.strip(), supporting_information=data.supporting_information, status='pending', notice_minutes_at_submission=policy.minimum_notice_minutes)
     if not row.reason:
         raise HTTPException(422, 'Reason is required')
     db.add(row)
@@ -113,8 +166,8 @@ def decide(request_id: UUID, data: Decision, user: Principal = Depends(get_princ
     row = db.scalar(select(LeaveRequest).where(LeaveRequest.id == request_id).with_for_update())
     if not row:
         raise HTTPException(404, 'Request not found')
-    if 'Lead' not in user.roles or row.team_id not in user.lead_team_ids or row.employee_id == user.id:
-        raise HTTPException(403, 'Responsible team lead required')
+    if 'Lead' not in user.roles or row.employee_id == user.id:
+        raise HTTPException(403, 'Lead access to another employee request required')
     if row.status != 'pending':
         raise HTTPException(409, 'Request has already been decided')
     reason = data.reason.strip()
@@ -125,18 +178,7 @@ def decide(request_id: UUID, data: Decision, user: Principal = Depends(get_princ
     row.decision_reason = reason
     row.decided_at = datetime.now(timezone.utc)
     db.add(AuditLog(actor_id=user.id, action='leave_decided', record_type='leave_request', record_id=str(row.id), details={'decision': data.decision, 'reason': reason}))
-    if data.decision == 'approved':
-        recipient_ids = db.scalars(select(Profile.id).where(Profile.is_active.is_(True))).all()
-        db.add_all([
-            NotificationRecord(
-                user_id=recipient_id,
-                event_type='leave_request_approved',
-                title='Leave request approved',
-                message='A leave request has been approved.',
-                link_url='/leave',
-            )
-            for recipient_id in recipient_ids
-        ])
+    db.add_all(_leave_decision_notifications(row, db))
     db.commit()
     db.refresh(row)
     return row

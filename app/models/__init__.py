@@ -70,6 +70,20 @@ class HoursToMinutes(TypeDecorator[int]):
         return value * 60 if value is not None else None
 
 
+class DailyUpdate(Base):
+    __tablename__ = 'daily_updates'
+    __table_args__ = (UniqueConstraint('author_id', 'work_date', name='uq_daily_updates_author_date'),)
+
+    id: Mapped[UUID] = mapped_column(primary_key=True, default=uuid4)
+    author_id: Mapped[UUID] = mapped_column(ForeignKey('profiles.id'), nullable=False)
+    work_date: Mapped[date] = mapped_column(Date, nullable=False, index=True)
+    completed: Mapped[str] = mapped_column(Text, nullable=False)
+    planned: Mapped[str] = mapped_column(Text, nullable=False, default='')
+    blockers: Mapped[str] = mapped_column(Text, nullable=False, default='')
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), onupdate=func.now())
+
+
 class Profile(Base):
     __tablename__ = 'profiles'
 
@@ -181,7 +195,7 @@ class LeaveRequest(Base):
 
     id: Mapped[UUID] = mapped_column(primary_key=True, default=uuid4)
     employee_id: Mapped[UUID] = mapped_column('user_id', ForeignKey('profiles.id'), index=True)
-    team_id: Mapped[UUID] = mapped_column(ForeignKey('teams.id'), index=True)
+    team_id: Mapped[UUID | None] = mapped_column(ForeignKey('teams.id'), index=True, nullable=True)
     leave_type: Mapped[str] = mapped_column('request_type', LeaveTypeValue(), ForeignKey('leave_policies.request_type'), index=True)
     start_at: Mapped[datetime] = mapped_column('start_date', DateTime(timezone=True), index=True)
     end_at: Mapped[datetime] = mapped_column('end_date', DateTime(timezone=True), index=True)

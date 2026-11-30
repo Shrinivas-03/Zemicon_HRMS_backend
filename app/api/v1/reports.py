@@ -20,7 +20,6 @@ from app.models import (
     Profile,
     Role,
     TaskRecord,
-    TeamMembership,
     UserRole,
 )
 
@@ -55,12 +54,6 @@ def _utc_bounds(start: date, end: date, tz: ZoneInfo) -> tuple[datetime, datetim
     return start_local.astimezone(timezone.utc), end_local.astimezone(timezone.utc)
 
 
-def _team_employee_ids(user: Principal):
-    return select(TeamMembership.user_id).where(
-        TeamMembership.team_id.in_(user.lead_team_ids)
-    )
-
-
 def _employee_scope(user: Principal):
     employee_users = select(UserRole.user_id).join(Role, Role.id == UserRole.role_id).where(
         func.lower(Role.name) == "employee"
@@ -73,21 +66,15 @@ def _employee_scope(user: Principal):
         Profile.id.in_(employee_users),
         Profile.id.not_in(management_users),
     )
-    if "Admin" in user.roles:
-        return employee_filter
-    return and_(employee_filter, Profile.id.in_(_team_employee_ids(user)))
+    return employee_filter
 
 
 def _leave_scope(user: Principal):
-    if "Admin" in user.roles:
-        return True
-    return LeaveRequest.team_id.in_(user.lead_team_ids)
+    return True
 
 
 def _task_scope(user: Principal):
-    if "Admin" in user.roles:
-        return True
-    return TaskRecord.assigned_to_id.in_(_team_employee_ids(user))
+    return True
 
 
 def _date_series(start: date, end: date) -> dict[date, dict[str, int | bool]]:
@@ -413,7 +400,7 @@ def report_overview(
         "from_date": start.isoformat(),
         "to_date": end.isoformat(),
         "timezone": tz_name,
-        "scope": "organization" if "Admin" in user.roles else "team",
+        "scope": "organization",
         "attendance_provisional_dates": [today.isoformat()] if start <= today <= end else [],
         "totals": {
             "attendance": attendance,

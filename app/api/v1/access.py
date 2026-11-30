@@ -30,7 +30,8 @@ class InviteCreate(BaseModel):
     email: EmailStr
     employee_code: str = Field(min_length=1, max_length=100)
     department: str | None = Field(default=None, max_length=200)
-    team_id: UUID
+    # Accepted for older clients; new invitations are always created without a team.
+    team_id: UUID | None = None
     intended_role: Literal['employee', 'lead'] = Field(
         default='employee', validation_alias=AliasChoices('intended_role', 'role'),
     )
@@ -100,7 +101,7 @@ def _as_utc(value: datetime) -> datetime:
     return value.replace(tzinfo=timezone.utc) if value.tzinfo is None else value.astimezone(timezone.utc)
 
 
-def _send_invitation(invite: Invitation, team: Team, raw_token: str) -> None:
+def _send_invitation(invite: Invitation, team: Team | None, raw_token: str) -> None:
     settings = get_settings()
     query = urlencode({'invitation': str(invite.id), 'token': raw_token})
     accept_url = f'{settings.frontend_origin.rstrip("/")}/accept-invite?{query}'
@@ -110,7 +111,7 @@ def _send_invitation(invite: Invitation, team: Team, raw_token: str) -> None:
             recipient=invite.email,
             full_name=invite.full_name or invite.email,
             role=invite.role,
-            team_name=team.name,
+            team_name=team.name if team else None,
             expires_at=expires_at.strftime('%d %b %Y %H:%M UTC'),
             accept_url=accept_url,
         )
@@ -165,9 +166,39 @@ def _active_admin_count(db: Session) -> int:
     ) or 0
 
 
-def _require_admin_invitation_access(actor: Principal) -> None:
-    if 'Admin' not in actor.roles:
-        raise HTTPException(403, 'Admin role required')
+def _invitation_scope_filters(actor: Principal):
+    if 'Admin' in actor.roles:
+        return []
+    if 'Lead' in actor.roles:
+        return [
+            Invitation.role == 'employee',
+            Invitation.invited_by == actor.id,
+        ]
+    raise HTTPException(403, 'Admin or Lead role required')
+
+
+def _require_invitation_create_access(data: InviteCreate, actor: Principal) -> None:
+    if 'Admin' in actor.roles:
+        return
+    if (
+        'Lead' in actor.roles
+        and data.intended_role == 'employee'
+    ):
+        return
+    raise HTTPException(403, 'Leads may invite Employees only')
+
+
+def _require_invitation_record_access(invite: Invitation, actor: Principal) -> None:
+    if 'Admin' in actor.roles:
+        return
+    if (
+        'Lead' in actor.roles
+        and invite.role == 'employee'
+        and invite.invited_by == actor.id
+    ):
+        return
+    # Do not reveal whether an invitation is outside the Lead's scope or belongs to another inviter.
+    raise HTTPException(404, 'Invitation not found')
 
 
 def _validate_invitation_token(invite: Invitation | None, raw_token: str, db: Session) -> Invitation:
@@ -187,25 +218,20 @@ def current_user(user: Principal = Depends(get_principal), db: Session = Depends
     profile = db.get(Profile, user.id)
     if profile is None:
         raise HTTPException(403, 'Profile onboarding is incomplete')
-    teams = db.execute(
-        select(TeamMembership, Team).join(Team, Team.id == TeamMembership.team_id)
-        .where(TeamMembership.user_id == user.id)
-    ).all()
     permissions: set[str] = {'dashboard:read', 'profile:read', 'profile:update:self'}
     if 'Employee' in user.roles or 'Lead' in user.roles:
         permissions |= {'leave:create:self', 'leave:read:self'}
     if 'Lead' in user.roles:
-        permissions |= {'leave:read:team', 'leave:decide:team'}
+        permissions |= {'leave:read:organization', 'leave:decide:organization',
+                        'users:read:organization', 'reports:read:organization',
+                        'invitation:create:employee'}
     if 'Admin' in user.roles:
         permissions |= {'users:read:organization', 'users:manage', 'roles:manage', 'audit:read', 'reports:read:organization', 'leave:manage:organization', 'invitation:create:employee', 'invitation:create:lead'}
     return {
         'id': str(profile.id), 'employee_id': profile.employee_code,
         'full_name': profile.name, 'email': profile.email,
         'roles': sorted(role.casefold() for role in user.roles),
-        'team_memberships': [
-            {'team_id': str(m.team_id), 'name': t.name, 'is_lead': m.is_lead}
-            for m, t in teams
-        ],
+        'team_memberships': [],
         'is_active': profile.is_active, 'permissions': sorted(permissions),
     }
 
@@ -220,11 +246,16 @@ def record_session_event(data: SessionEvent, request: Request,
 
 @router.post('/admin/invitations', response_model=InviteOut, status_code=201)
 def create_invitation(data: InviteCreate, request: Request, actor: Principal = Depends(get_principal), db: Session = Depends(get_db)):
-    _require_admin_invitation_access(actor)
+    _require_invitation_create_access(data, actor)
     _enforce_rate_limit(db, actor.id, 'invitation_created', 5, timedelta(hours=1))
     now = datetime.now(timezone.utc)
+    expiration_filters = [] if 'Admin' in actor.roles else [
+        Invitation.role == 'employee',
+        Invitation.invited_by == actor.id,
+    ]
     db.query(Invitation).filter(
         Invitation.status == 'Pending', Invitation.expires_at <= now,
+        *expiration_filters,
     ).update({'status': 'Expired'}, synchronize_session=False)
     db.flush()
     email = str(data.email).casefold()
@@ -241,12 +272,9 @@ def create_invitation(data: InviteCreate, request: Request, actor: Principal = D
         raise HTTPException(409, 'An account or pending invitation already exists for this email')
     if code_exists or code_pending:
         raise HTTPException(409, 'Employee ID is already in use')
-    team = db.get(Team, data.team_id)
-    if not team:
-        raise HTTPException(422, 'Team not found')
     invite = Invitation(
         email=email, full_name=data.full_name, employee_code=employee_code,
-        role=data.intended_role, department=data.department or team.name, intended_team_id=data.team_id,
+        role=data.intended_role, department=data.department, intended_team_id=None,
         invited_by=actor.id, status='Pending', expires_at=now + timedelta(days=data.expires_in_days),
     )
     raw_token = secrets.token_urlsafe(48)
@@ -254,14 +282,14 @@ def create_invitation(data: InviteCreate, request: Request, actor: Principal = D
     db.add(invite)
     try:
         db.flush()
-        _audit(db, actor.id, 'invitation_created', 'invitation', str(invite.id), {'role': data.intended_role, 'team_id': str(data.team_id)}, request)
+        _audit(db, actor.id, 'invitation_created', 'invitation', str(invite.id), {'role': data.intended_role}, request)
         db.commit()
     except IntegrityError:
         db.rollback()
         raise HTTPException(409, 'An active invitation already exists for this email') from None
     db.refresh(invite)
     try:
-        _send_invitation(invite, team, raw_token)
+        _send_invitation(invite, None, raw_token)
     except HTTPException as exc:
         _audit(db, actor.id, 'invitation_email_failed', 'invitation', str(invite.id),
                {'http_status': exc.status_code}, request)
@@ -272,7 +300,7 @@ def create_invitation(data: InviteCreate, request: Request, actor: Principal = D
     db.commit()
     db.refresh(invite)
     inviter = db.get(Profile, invite.invited_by)
-    return _invite_out(invite, team.name, inviter.name if inviter else None)
+    return _invite_out(invite, None, inviter.name if inviter else None)
 
 
 def _invite_out(invite: Invitation, team_name: str | None = None,
@@ -293,12 +321,15 @@ def list_invitations(search: str | None = Query(default=None, max_length=100),
                      status: Literal['Pending', 'Accepted', 'Expired', 'Revoked'] | None = None,
                      limit: int = Query(50, ge=1, le=100), offset: int = Query(0, ge=0),
                      actor: Principal = Depends(get_principal), db: Session = Depends(get_db)):
-    _require_admin_invitation_access(actor)
+    invitation_scope = _invitation_scope_filters(actor)
     now = datetime.now(timezone.utc)
-    db.query(Invitation).filter(Invitation.status == 'Pending', Invitation.expires_at <= now).update({'status': 'Expired'}, synchronize_session=False)
+    db.query(Invitation).filter(
+        Invitation.status == 'Pending', Invitation.expires_at <= now,
+        *invitation_scope,
+    ).update({'status': 'Expired'}, synchronize_session=False)
     db.commit()
     inviter = aliased(Profile)
-    filters = []
+    filters = list(invitation_scope)
     if role:
         filters.append(Invitation.role == role)
     if status:
@@ -327,10 +358,10 @@ def list_invitations(search: str | None = Query(default=None, max_length=100),
 
 @router.get('/admin/invitations/{invitation_id}', response_model=InviteOut)
 def get_invitation(invitation_id: UUID, actor: Principal = Depends(get_principal), db: Session = Depends(get_db)):
-    _require_admin_invitation_access(actor)
     invite = db.get(Invitation, invitation_id)
     if not invite:
         raise HTTPException(404, 'Invitation not found')
+    _require_invitation_record_access(invite, actor)
     if invite.status == 'Pending' and _as_utc(invite.expires_at) <= datetime.now(timezone.utc):
         invite.status = 'Expired'
         db.commit()
@@ -342,10 +373,10 @@ def get_invitation(invitation_id: UUID, actor: Principal = Depends(get_principal
 
 @router.post('/admin/invitations/{invitation_id}/resend', response_model=InviteOut)
 def resend_invitation(invitation_id: UUID, request: Request, actor: Principal = Depends(get_principal), db: Session = Depends(get_db)):
-    _require_admin_invitation_access(actor)
     previous_invite = db.scalar(select(Invitation).where(Invitation.id == invitation_id).with_for_update())
     if not previous_invite:
         raise HTTPException(404, 'Invitation not found')
+    _require_invitation_record_access(previous_invite, actor)
     now = datetime.now(timezone.utc)
     if previous_invite.status == 'Pending' and _as_utc(previous_invite.expires_at) <= now:
         previous_invite.status = 'Expired'
@@ -370,7 +401,7 @@ def resend_invitation(invitation_id: UUID, request: Request, actor: Principal = 
         invite = Invitation(
             email=previous_invite.email, full_name=previous_invite.full_name,
             employee_code=previous_invite.employee_code, role=previous_invite.role,
-            department=previous_invite.department, intended_team_id=previous_invite.intended_team_id,
+            department=previous_invite.department, intended_team_id=None,
             invited_by=actor.id, token=token_digest(raw_token),
             status='Pending', expires_at=now + timedelta(days=7),
         )
@@ -391,8 +422,6 @@ def resend_invitation(invitation_id: UUID, request: Request, actor: Principal = 
         _audit(db, actor.id, 'invitation_resend_started', 'invitation', str(invite.id), request=request)
         db.commit()
     team = db.get(Team, invite.intended_team_id) if invite.intended_team_id else None
-    if not team:
-        raise HTTPException(422, 'Invitation team no longer exists')
     try:
         _send_invitation(invite, team, raw_token)
     except HTTPException as exc:
@@ -407,15 +436,15 @@ def resend_invitation(invitation_id: UUID, request: Request, actor: Principal = 
     db.commit()
     db.refresh(invite)
     inviter = db.get(Profile, invite.invited_by)
-    return _invite_out(invite, team.name, inviter.name if inviter else None)
+    return _invite_out(invite, team.name if team else None, inviter.name if inviter else None)
 
 
 @router.post('/admin/invitations/{invitation_id}/revoke', response_model=InviteOut)
 def revoke_invitation(invitation_id: UUID, request: Request, actor: Principal = Depends(get_principal), db: Session = Depends(get_db)):
-    _require_admin_invitation_access(actor)
     invite = db.scalar(select(Invitation).where(Invitation.id == invitation_id).with_for_update())
     if not invite:
         raise HTTPException(404, 'Invitation not found')
+    _require_invitation_record_access(invite, actor)
     if invite.status != 'Pending':
         raise HTTPException(409, 'Only pending invitations can be revoked')
     _enforce_rate_limit(db, actor.id, 'invitation_revoked', 10, timedelta(minutes=1))
@@ -472,12 +501,6 @@ def accept_invitation(invitation_id: UUID, data: InvitationAcceptance, request: 
     ids = _role_ids(db, wanted)
     for role_name in wanted - assigned:
         db.add(UserRole(user_id=user_id, role_id=ids[role_name]))
-    if invite.intended_team_id:
-        membership = db.get(TeamMembership, (invite.intended_team_id, user_id))
-        if not membership:
-            db.add(TeamMembership(team_id=invite.intended_team_id, user_id=user_id, is_lead=invite.role == 'lead'))
-        elif invite.role == 'lead':
-            membership.is_lead = True
     invite.status = 'Accepted'
     invite.accepted_at = now
     invite.token = None
@@ -494,44 +517,84 @@ def accept_invitation(invitation_id: UUID, data: InvitationAcceptance, request: 
 def list_users(limit: int = Query(50, ge=1, le=100), offset: int = Query(0, ge=0),
                actor: Principal = Depends(get_principal), db: Session = Depends(get_db)):
     query = select(Profile).order_by(Profile.name)
-    if 'Admin' not in actor.roles:
-        if 'Lead' in actor.roles:
-            team_user_ids = select(TeamMembership.user_id).where(TeamMembership.team_id.in_(actor.lead_team_ids))
-            query = query.where(Profile.id.in_(team_user_ids))
-        else:
-            query = query.where(Profile.id == actor.id)
-    return [_user_out(db, profile) for profile in db.scalars(query.offset(offset).limit(limit)).all()]
+    if 'Admin' in actor.roles:
+        profiles = db.scalars(query.offset(offset).limit(limit)).all()
+        include_admin_fields = True
+    elif 'Lead' in actor.roles:
+        profiles = db.scalars(query.where(*_lead_employee_scope()).offset(offset).limit(limit)).all()
+        include_admin_fields = False
+    else:
+        profiles = db.scalars(query.where(Profile.id == actor.id).offset(offset).limit(limit)).all()
+        include_admin_fields = False
+    if not profiles:
+        return []
+    ids = [profile.id for profile in profiles]
+    roles = {profile.id: [] for profile in profiles}
+    for user_id, name in db.execute(select(UserRole.user_id, Role.name).join(Role, Role.id == UserRole.role_id).where(UserRole.user_id.in_(ids))):
+        roles[user_id].append(name.casefold())
+    teams = {profile.id: [] for profile in profiles}
+    if include_admin_fields:
+        for membership, team in db.execute(select(TeamMembership, Team).join(Team).where(TeamMembership.user_id.in_(ids))):
+            teams[membership.user_id].append({'id': str(membership.team_id), 'name': team.name, 'is_lead': membership.is_lead})
+    result = []
+    for profile in profiles:
+        row = {'id': str(profile.id), 'full_name': profile.name, 'email': profile.email,
+               'department': profile.department, 'roles': sorted(roles[profile.id]), 'is_active': profile.is_active}
+        if include_admin_fields:
+            row.update({'employee_id': profile.employee_code, 'teams': teams[profile.id]})
+        result.append(row)
+    return result
 
 
 @router.get('/teams')
 def list_teams(actor: Principal = Depends(get_principal), db: Session = Depends(get_db)):
-    if 'Admin' in actor.roles:
-        query = select(Team).order_by(Team.name)
-    elif 'Lead' in actor.roles:
-        query = select(Team).where(Team.id.in_(actor.lead_team_ids)).order_by(Team.name)
-    else:
-        raise HTTPException(403, 'Lead or Admin role required')
+    if 'Admin' not in actor.roles:
+        raise HTTPException(403, 'Admin role required to access legacy team records')
+    query = select(Team).order_by(Team.name)
     return [{'id': str(team.id), 'name': team.name} for team in db.scalars(query).all()]
 
 
-def _user_out(db: Session, profile: Profile) -> dict:
-    team_rows = db.execute(select(TeamMembership, Team).join(Team).where(TeamMembership.user_id == profile.id)).all()
-    return {'id': str(profile.id), 'employee_id': profile.employee_code, 'full_name': profile.name,
+def _lead_employee_scope():
+    employee_users = select(UserRole.user_id).join(Role, Role.id == UserRole.role_id).where(
+        func.lower(Role.name) == 'employee'
+    )
+    management_users = select(UserRole.user_id).join(Role, Role.id == UserRole.role_id).where(
+        func.lower(Role.name).in_(('admin', 'lead'))
+    )
+    return Profile.is_active.is_(True), Profile.id.in_(employee_users), Profile.id.not_in(management_users)
+
+
+def _user_out(db: Session, profile: Profile, *, include_admin_fields: bool) -> dict:
+    result = {'id': str(profile.id), 'full_name': profile.name,
             'email': profile.email, 'department': profile.department,
-            'roles': sorted(_profile_roles(db, profile.id)), 'is_active': profile.is_active,
-            'teams': [{'id': str(m.team_id), 'name': t.name, 'is_lead': m.is_lead} for m, t in team_rows]}
+            'roles': sorted(_profile_roles(db, profile.id)), 'is_active': profile.is_active}
+    if include_admin_fields:
+        team_rows = db.execute(select(TeamMembership, Team).join(Team).where(TeamMembership.user_id == profile.id)).all()
+        result.update({
+            'employee_id': profile.employee_code,
+            'teams': [{'id': str(m.team_id), 'name': t.name, 'is_lead': m.is_lead} for m, t in team_rows],
+        })
+    return result
 
 
 @router.get('/users/{user_id}')
 def get_user(user_id: UUID, actor: Principal = Depends(get_principal), db: Session = Depends(get_db)):
+    if 'Admin' in actor.roles:
+        profile = db.get(Profile, user_id)
+        if not profile:
+            raise HTTPException(404, 'User not found')
+        return _user_out(db, profile, include_admin_fields=True)
+    if 'Lead' in actor.roles:
+        profile = db.scalar(select(Profile).where(Profile.id == user_id, *_lead_employee_scope()))
+        if not profile:
+            raise HTTPException(404, 'User not found')
+        return _user_out(db, profile, include_admin_fields=False)
+    if user_id != actor.id:
+        raise HTTPException(404, 'User not found')
     profile = db.get(Profile, user_id)
     if not profile:
         raise HTTPException(404, 'User not found')
-    if 'Admin' not in actor.roles and profile.id != actor.id:
-        member = db.scalar(select(TeamMembership).where(TeamMembership.user_id == profile.id, TeamMembership.team_id.in_(actor.lead_team_ids))) if 'Lead' in actor.roles and actor.lead_team_ids else None
-        if not member:
-            raise HTTPException(404, 'User not found')
-    return _user_out(db, profile)
+    return _user_out(db, profile, include_admin_fields=False)
 
 
 @router.patch('/users/{user_id}')
@@ -552,7 +615,7 @@ def update_user(user_id: UUID, data: ProfilePatch, request: Request,
         setattr(profile, attr, value.strip() if isinstance(value, str) else value)
     _audit(db, actor.id, 'profile_updated', 'profile', str(user_id), {'changed_fields': sorted(changes), 'previous': previous}, request)
     db.commit()
-    return _user_out(db, profile)
+    return _user_out(db, profile, include_admin_fields='Admin' in actor.roles)
 
 
 @router.patch('/users/{user_id}/roles')
@@ -582,7 +645,7 @@ def update_user_roles(user_id: UUID, data: RolePatch, request: Request,
     profile.role = sorted(data.roles)[0]
     _audit(db, actor.id, 'roles_updated', 'profile', str(user_id), {'before': sorted(previous), 'after': sorted(data.roles)}, request)
     db.commit()
-    return _user_out(db, profile)
+    return _user_out(db, profile, include_admin_fields=True)
 
 
 @router.post('/users/{user_id}/deactivate')

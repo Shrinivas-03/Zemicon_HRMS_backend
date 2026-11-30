@@ -9,7 +9,6 @@ Status = Literal['pending', 'approved', 'rejected', 'cancelled']
 
 class RequestCreate(BaseModel):
     leave_type: LeaveType
-    team_id: UUID
     start_at: datetime
     end_at: datetime
     reason: str = Field(min_length=1, max_length=5000)
@@ -27,7 +26,7 @@ class RequestOut(BaseModel):
     model_config = ConfigDict(from_attributes=True)
     id: UUID
     employee_id: UUID
-    team_id: UUID
+    team_id: UUID | None
     leave_type: LeaveType
     start_at: datetime
     end_at: datetime
