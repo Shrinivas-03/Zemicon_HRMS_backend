@@ -15,24 +15,28 @@ from app.api.v1.auth import router as auth_router
 from app.api.v1.meetings import router as meetings_router
 from app.api.v1.notifications import router as notifications_router
 from app.api.v1.dashboard import router as dashboard_router
+from app.api.v1.attendance import router as attendance_router
 from app.api.dependencies import Principal, get_principal, require_lead_or_admin
 from app.core.config import get_settings
 from app.db.session import get_db
 from app.schemas.meetings import ActionPointTaskCreate
 from app.services.tasks import create_task_from_action_point, create_workspace_task
-from app.services.scheduler import task_reminder_scheduler_loop, process_task_reminders
+from app.services.scheduler import task_reminder_scheduler_loop, process_task_reminders, attendance_finalization_scheduler_loop
 
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    # Start the daily 9 AM task reminder background worker
+    # Start background scheduled workers (Section 4.3 & 9.1)
     reminder_task = asyncio.create_task(task_reminder_scheduler_loop())
+    attendance_task = asyncio.create_task(attendance_finalization_scheduler_loop())
     yield
     reminder_task.cancel()
+    attendance_task.cancel()
     try:
-        await reminder_task
+        await asyncio.gather(reminder_task, attendance_task, return_exceptions=True)
     except asyncio.CancelledError:
         pass
+
 
 
 app = FastAPI(title="Zemicon Workspace API", version="0.1.0", lifespan=lifespan)
@@ -52,6 +56,7 @@ app.include_router(auth_router, prefix="/api/v1")
 app.include_router(meetings_router, prefix="/api/v1")
 app.include_router(notifications_router, prefix="/api/v1")
 app.include_router(dashboard_router, prefix="/api/v1")
+app.include_router(attendance_router, prefix="/api/v1")
 
 
 @app.post("/api/v1/tasks/trigger-reminders")

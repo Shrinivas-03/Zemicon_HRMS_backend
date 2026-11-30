@@ -367,3 +367,30 @@ class NotificationRecord(Base):
     email_sent: Mapped[bool] = mapped_column(Boolean, default=False, server_default='false')
     email_error: Mapped[str | None] = mapped_column(Text)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+
+
+class AttendanceEntry(Base):
+    __tablename__ = 'attendance_entries'
+
+    id: Mapped[UUID] = mapped_column(primary_key=True, default=uuid4)
+    user_id: Mapped[UUID] = mapped_column(ForeignKey('profiles.id', ondelete='CASCADE'), index=True)
+    date: Mapped[date] = mapped_column(Date, nullable=False, index=True)
+    entry_time: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    exit_time: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    working_hours: Mapped[Decimal | None] = mapped_column(Numeric(4, 2), nullable=True)
+    timezone: Mapped[str] = mapped_column(Text, default='Asia/Kolkata', server_default='Asia/Kolkata')
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+
+
+class AttendanceDailySummary(Base):
+    __tablename__ = 'attendance_daily_summaries'
+
+    id: Mapped[UUID] = mapped_column(primary_key=True, default=uuid4)
+    user_id: Mapped[UUID] = mapped_column(ForeignKey('profiles.id', ondelete='CASCADE'), index=True)
+    date: Mapped[date] = mapped_column(Date, nullable=False, index=True)
+    total_hours: Mapped[Decimal] = mapped_column(Numeric(4, 2), default=Decimal('0.00'), server_default='0')
+    is_short_hours: Mapped[bool] = mapped_column(Boolean, default=False, server_default='false')
+    consecutive_short_days_count: Mapped[int] = mapped_column(Integer, default=0, server_default='0')
+    leave_status: Mapped[str | None] = mapped_column(Text, nullable=True)
+    finalized_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+
