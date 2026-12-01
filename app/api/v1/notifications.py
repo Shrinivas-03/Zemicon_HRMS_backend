@@ -1,7 +1,8 @@
+from datetime import datetime, timedelta, timezone
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, HTTPException, Query
-from sqlalchemy import func, select, update
+from sqlalchemy import delete, func, select, update
 from sqlalchemy.orm import Session
 
 from app.api.dependencies import Principal, get_principal
@@ -9,6 +10,12 @@ from app.db.session import get_db
 from app.models import NotificationRecord
 
 router = APIRouter(prefix='/notifications', tags=['notifications'])
+
+NOTIFICATION_TTL_DAYS = 3
+
+
+def _notification_cutoff() -> datetime:
+    return datetime.now(timezone.utc) - timedelta(days=NOTIFICATION_TTL_DAYS)
 
 
 @router.get('')
@@ -18,10 +25,23 @@ def list_notifications(
     user: Principal = Depends(get_principal),
     db: Session = Depends(get_db),
 ):
-    query = select(NotificationRecord).where(NotificationRecord.user_id == user.id)
+    cutoff = _notification_cutoff()
+    db.execute(
+        delete(NotificationRecord).where(
+            NotificationRecord.user_id == user.id,
+            NotificationRecord.created_at < cutoff,
+        )
+    )
+    db.commit()
+
+    active_filter = (
+        NotificationRecord.user_id == user.id,
+        NotificationRecord.created_at >= cutoff,
+    )
+    query = select(NotificationRecord).where(*active_filter)
     unread_count = db.scalar(
         select(func.count()).select_from(NotificationRecord).where(
-            NotificationRecord.user_id == user.id,
+            *active_filter,
             NotificationRecord.is_read.is_(False),
         )
     ) or 0

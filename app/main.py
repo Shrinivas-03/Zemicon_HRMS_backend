@@ -8,7 +8,7 @@ from uuid import UUID
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
-from app.schemas.tasks import Task, TaskCreateRequest, TaskStatusChangeRequest, TaskCommentRequest, TaskStatus, UserProfile, UserRole
+from app.schemas.tasks import Task, TaskCreateRequest, TaskUpdateRequest, TaskStatusChangeRequest, TaskCommentRequest, TaskStatus, UserProfile, UserRole as TaskUserRole
 from app.task_store import store
 from app.api.v1.leave import router as leave_router
 from app.api.v1.access import router as access_router
@@ -23,7 +23,7 @@ from app.api.dependencies import Principal, get_principal, require_admin, requir
 from app.core.config import get_settings
 from app.db.session import get_db
 from app.schemas.meetings import ActionPointTaskCreate
-from app.services.tasks import create_task_from_action_point, create_workspace_task
+from app.services.tasks import create_task_from_action_point, create_workspace_task, update_workspace_task
 from app.services.scheduler import task_reminder_scheduler_loop, process_task_reminders, attendance_finalization_scheduler_loop
 from app.models import AuditLog, Profile, Role, UserRole
 
@@ -107,7 +107,7 @@ def trigger_task_reminders_now(
 
 def get_current_user(principal: Principal = Depends(get_principal)) -> UserProfile:
     # Convert authenticated, database-backed roles for the legacy task store.
-    role = UserRole.ADMIN if 'Admin' in principal.roles else UserRole.LEAD if 'Lead' in principal.roles else UserRole.EMPLOYEE
+    role = TaskUserRole.ADMIN if 'Admin' in principal.roles else TaskUserRole.LEAD if 'Lead' in principal.roles else TaskUserRole.EMPLOYEE
     return UserProfile(id=str(principal.id), name=principal.name, email=principal.email, role=role)
 
 
@@ -245,6 +245,17 @@ async def get_task_details(
     if not task:
         raise HTTPException(status_code=404, detail="Task not found or access restricted")
     return task
+
+
+@app.patch("/api/v1/tasks/{task_id}", response_model=Task)
+def update_task_details(
+    task_id: UUID,
+    req: TaskUpdateRequest,
+    request: Request,
+    principal: Principal = Depends(require_lead_or_admin),
+    db: Session = Depends(get_db),
+):
+    return update_workspace_task(db, task_id, req, principal, request)
 
 
 @app.patch("/api/v1/tasks/{task_id}/status", response_model=Task)

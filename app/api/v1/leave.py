@@ -1,5 +1,6 @@
 from datetime import datetime, timezone
 from decimal import Decimal
+import logging
 from typing import Literal
 from uuid import UUID
 from zoneinfo import ZoneInfo
@@ -11,8 +12,66 @@ from app.core.config import get_settings
 from app.db.session import get_db
 from app.models import AuditLog, LeavePolicy, LeaveRequest, NotificationRecord, Profile, Role, UserRole
 from app.schemas.leave import Decision, LeaveType, PolicyUpdate, RequestCreate, RequestOut, Status
+from app.services.email import send_leave_application_lead_email
 
 router = APIRouter(prefix='/leave', tags=['leave'])
+logger = logging.getLogger(__name__)
+
+_LEAVE_TYPE_LABELS = {
+    'casual': 'Casual Leave',
+    'sick': 'Sick Leave',
+    'emergency': 'Emergency Leave',
+    'half_day': 'Half-Day Leave',
+}
+
+
+def _notify_leads_of_leave_request(row: LeaveRequest, requester: Principal, db: Session) -> None:
+    """Send an email notification to active Leads only when an employee applies for leave (not WFH)."""
+    if row.leave_type == 'wfh':
+        return
+
+    leads = db.scalars(
+        select(Profile)
+        .join(UserRole, UserRole.user_id == Profile.id)
+        .join(Role, Role.id == UserRole.role_id)
+        .where(
+            Profile.is_active.is_(True),
+            Profile.id != requester.id,
+            func.lower(Role.name) == 'lead',
+        )
+        .distinct()
+        .order_by(Profile.id)
+    ).all()
+    if not leads:
+        return
+
+    try:
+        tz = ZoneInfo(get_settings().app_timezone)
+    except Exception:
+        tz = timezone.utc
+    start_at = row.start_at if row.start_at.tzinfo else row.start_at.replace(tzinfo=timezone.utc)
+    end_at = row.end_at if row.end_at.tzinfo else row.end_at.replace(tzinfo=timezone.utc)
+    start_date = start_at.astimezone(tz).date().isoformat()
+    end_date = end_at.astimezone(tz).date().isoformat()
+    employee = db.get(Profile, requester.id)
+    employee_name = employee.name if employee else (requester.name or 'Employee')
+    employee_email = employee.email if employee else requester.email
+    leave_type_label = _LEAVE_TYPE_LABELS.get(row.leave_type, row.leave_type.replace('_', ' ').title())
+
+    for lead in leads:
+        try:
+            send_leave_application_lead_email(
+                recipient=lead.email,
+                lead_name=lead.name,
+                employee_name=employee_name,
+                employee_email=employee_email,
+                leave_type_label=leave_type_label,
+                start_date=start_date,
+                end_date=end_date,
+                reason=row.reason,
+            )
+        except Exception:
+            logger.exception('Leave request email delivery to Lead %s failed', lead.email)
 
 
 def scope_filter(scope: str, user: Principal):
@@ -129,6 +188,7 @@ def create_request(data: RequestCreate, user: Principal = Depends(get_principal)
     db.add(row)
     db.commit()
     db.refresh(row)
+    _notify_leads_of_leave_request(row, user, db)
     return row
 
 
