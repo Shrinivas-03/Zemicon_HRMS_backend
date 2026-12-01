@@ -17,8 +17,10 @@ from app.models import (
     NotificationRecord,
     Profile,
     TaskLinkRecord,
+    TaskAssigneeRecord,
     TaskRecord,
     TaskUpdateRecord,
+    UserAccount,
 )
 from app.schemas.meetings import ActionPointTaskCreate
 from app.schemas.tasks import Task, TaskCreateRequest, TaskLink, TaskPriority, TaskStatus, TaskUpdate, TaskUpdateRequest
@@ -49,9 +51,24 @@ def _active_creator(db: Session, principal: Principal) -> Profile:
 
 def _active_assignee(db: Session, user_id: UUID) -> Profile:
     profile = db.get(Profile, user_id)
-    if not profile or not profile.is_active:
+    account = db.get(UserAccount, user_id)
+    if not profile or not profile.is_active or not account or not account.is_active:
         raise HTTPException(422, 'Choose an active workspace member as the task assignee')
     return profile
+
+
+def _resolve_assignees(db: Session, requested_ids: list[str | UUID] | None,
+                       legacy_id: str | UUID | None) -> list[Profile]:
+    raw_ids = requested_ids or ([legacy_id] if legacy_id else [])
+    if not raw_ids:
+        raise HTTPException(422, 'Choose at least one task assignee')
+    try:
+        ids = [value if isinstance(value, UUID) else UUID(str(value)) for value in raw_ids]
+    except (ValueError, TypeError):
+        raise HTTPException(422, 'Choose valid task assignees') from None
+    if len(ids) != len(set(ids)):
+        raise HTTPException(422, 'A task assignee can only be listed once')
+    return [_active_assignee(db, user_id) for user_id in ids]
 
 
 def _parse_date(value: str | None, field: str) -> date | None:
@@ -80,7 +97,7 @@ def _create_task_rows(
     db: Session,
     *,
     creator: Profile,
-    assignee: Profile,
+    assignees: list[Profile],
     title: str,
     description: str,
     priority: str,
@@ -88,14 +105,15 @@ def _create_task_rows(
     due_date: date | None,
     is_hidden: bool,
     links: list[tuple[str, str]],
-) -> tuple[TaskRecord, TaskUpdateRecord, list[TaskLinkRecord], NotificationRecord]:
+) -> tuple[TaskRecord, TaskUpdateRecord, list[TaskLinkRecord], list[NotificationRecord]]:
+    primary_assignee = assignees[0]
     task = TaskRecord(
         title=title,
         description=description,
         assigned_by_id=creator.id,
         assigned_by_name=creator.name,
-        assigned_to_id=assignee.id,
-        assigned_to_name=assignee.name,
+        assigned_to_id=primary_assignee.id,
+        assigned_to_name=primary_assignee.name,
         priority=priority,
         status=TaskStatus.NEW.value,
         start_date=start_date,
@@ -105,6 +123,9 @@ def _create_task_rows(
     db.add(task)
     db.flush()
 
+    assignee_rows = [TaskAssigneeRecord(task_id=task.id, user_id=user.id) for user in assignees]
+    db.add_all(assignee_rows)
+
     link_rows = [TaskLinkRecord(task_id=task.id, title=link_title, url=url) for link_title, url in links]
     db.add_all(link_rows)
     update = TaskUpdateRecord(
@@ -112,20 +133,36 @@ def _create_task_rows(
         user_id=creator.id,
         user_name=creator.name,
         update_type='COMMENT',
-        comment=f'Task created and assigned to {assignee.name}.',
+        comment=f"Task created and assigned to {', '.join(user.name for user in assignees)}.",
     )
-    notification = NotificationRecord(
-        user_id=assignee.id,
-        event_type='task_assigned',
-        title='New task assigned',
-        message=f'{creator.name} assigned you a task: {task.title}.',
-        link_url='/tasks',
-    )
-    db.add_all([update, notification])
-    return task, update, link_rows, notification
+    notifications = [
+        NotificationRecord(
+            user_id=assignee.id,
+            event_type='task_assigned',
+            title='New task assigned',
+            message=f'{creator.name} assigned you a task: {task.title}.',
+            link_url='/tasks',
+        )
+        for assignee in assignees
+    ]
+    db.add_all([update, *notifications])
+    return task, update, link_rows, notifications
 
 
-def _build_task_response(task: TaskRecord, updates: list[TaskUpdateRecord], links: list[TaskLinkRecord]) -> Task:
+def _build_task_response(db: Session, task: TaskRecord, updates: list[TaskUpdateRecord], links: list[TaskLinkRecord]) -> Task:
+    assignees = db.execute(
+        select(Profile.id, Profile.name)
+        .join(TaskAssigneeRecord, TaskAssigneeRecord.user_id == Profile.id)
+        .where(TaskAssigneeRecord.task_id == task.id)
+        .order_by(TaskAssigneeRecord.created_at, TaskAssigneeRecord.user_id)
+    ).all()
+    if not assignees:
+        assignees = [(task.assigned_to_id, task.assigned_to_name)]
+    elif task.assigned_to_id not in {user_id for user_id, _ in assignees}:
+        assignees.append((task.assigned_to_id, task.assigned_to_name))
+    assignees = sorted(assignees, key=lambda item: (item[0] != task.assigned_to_id, str(item[0])))
+    assigned_ids = [str(user_id) for user_id, _ in assignees]
+    assigned_names = [name for _, name in assignees]
     return Task(
         id=str(task.id),
         title=task.title,
@@ -134,6 +171,8 @@ def _build_task_response(task: TaskRecord, updates: list[TaskUpdateRecord], link
         assigned_by_name=task.assigned_by_name,
         assigned_to_id=str(task.assigned_to_id),
         assigned_to_name=task.assigned_to_name,
+        assigned_to_ids=assigned_ids,
+        assigned_to_names=assigned_names,
         priority=TaskPriority(task.priority),
         status=TaskStatus(task.status),
         start_date=task.start_date.isoformat() if task.start_date else None,
@@ -163,23 +202,28 @@ def _build_task_response(task: TaskRecord, updates: list[TaskUpdateRecord], link
     )
 
 
-def _task_response(task: TaskRecord, update: TaskUpdateRecord, links: list[TaskLinkRecord]) -> Task:
-    return _build_task_response(task, [update], links)
+def _task_response(db: Session, task: TaskRecord, update: TaskUpdateRecord, links: list[TaskLinkRecord]) -> Task:
+    return _build_task_response(db, task, [update], links)
 
 
-def _commit_and_notify(db: Session, notification: NotificationRecord, assignee: Profile,
+def _commit_and_notify(db: Session, notifications: list[NotificationRecord], assignees: list[Profile],
                        task: TaskRecord, due_date: date | None) -> None:
-    try:
-        send_task_assignment_email(
-            recipient=assignee.email,
-            full_name=assignee.name,
-            task_title=task.title,
-            due_date=due_date.isoformat() if due_date else 'not specified',
-        )
-        notification.email_sent = True
-    except Exception:
-        logger.exception('Task assignment email delivery failed')
-        notification.email_error = 'Task assignment email delivery failed'
+    assignees_by_id = {assignee.id: assignee for assignee in assignees}
+    for notification in notifications:
+        assignee = assignees_by_id.get(notification.user_id)
+        if assignee is None:
+            continue
+        try:
+            send_task_assignment_email(
+                recipient=assignee.email,
+                full_name=assignee.name,
+                task_title=task.title,
+                due_date=due_date.isoformat() if due_date else 'not specified',
+            )
+            notification.email_sent = True
+        except Exception:
+            logger.exception('Task assignment email delivery failed')
+            notification.email_error = 'Task assignment email delivery failed'
     try:
         db.commit()
     except Exception:
@@ -195,20 +239,16 @@ def create_workspace_task(db: Session, data: TaskCreateRequest, principal: Princ
         raise HTTPException(400, 'Title cannot be empty')
     _enforce_task_creation_limit(db, principal)
     creator = _active_creator(db, principal)
-    try:
-        assignee_id = UUID(data.assigned_to_id)
-    except ValueError:
-        raise HTTPException(422, 'Choose a valid task assignee') from None
-    assignee = _active_assignee(db, assignee_id)
+    assignees = _resolve_assignees(db, data.assigned_to_ids, data.assigned_to_id)
     start_date = _parse_date(data.start_date, 'Start date')
     due_date = _parse_date(data.due_date, 'Due date')
     if start_date and due_date and due_date < start_date:
         raise HTTPException(422, 'Task due date cannot be before its start date')
 
-    task, update, links, notification = _create_task_rows(
+    task, update, links, notifications = _create_task_rows(
         db,
         creator=creator,
-        assignee=assignee,
+        assignees=assignees,
         title=data.title.strip(),
         description=(data.description or '').strip(),
         priority=data.priority.value,
@@ -219,7 +259,7 @@ def create_workspace_task(db: Session, data: TaskCreateRequest, principal: Princ
     )
     db.add(AuditLog(
         actor_id=creator.id, action='task_created', record_type='task', record_id=str(task.id),
-        details={'assigned_to_id': str(assignee.id)},
+        details={'assigned_to_id': str(assignees[0].id), 'assigned_to_ids': [str(user.id) for user in assignees]},
         ip_address=request.client.host if request.client else None,
     ))
     try:
@@ -229,11 +269,12 @@ def create_workspace_task(db: Session, data: TaskCreateRequest, principal: Princ
         raise
     db.refresh(task)
     db.refresh(update)
-    db.refresh(notification)
+    for notification in notifications:
+        db.refresh(notification)
     for link in links:
         db.refresh(link)
-    response = _task_response(task, update, links)
-    _commit_and_notify(db, notification, assignee, task, due_date)
+    response = _task_response(db, task, update, links)
+    _commit_and_notify(db, notifications, assignees, task, due_date)
     return response
 
 
@@ -259,12 +300,12 @@ def create_task_from_action_point(
         raise HTTPException(409, 'A task has already been created for this action point')
 
     creator = _active_creator(db, principal)
-    assignee = _active_assignee(db, data.assigned_to_id)
+    assignees = _resolve_assignees(db, data.assigned_to_ids, data.assigned_to_id)
     start_date = data.start_date or datetime.now(timezone.utc).date()
-    task, update, links, notification = _create_task_rows(
+    task, update, links, notifications = _create_task_rows(
         db,
         creator=creator,
-        assignee=assignee,
+        assignees=assignees,
         title=data.title.strip(),
         description=data.description.strip(),
         priority=data.priority,
@@ -294,11 +335,12 @@ def create_task_from_action_point(
         raise
     db.refresh(task)
     db.refresh(update)
-    db.refresh(notification)
+    for notification in notifications:
+        db.refresh(notification)
     for link in links:
         db.refresh(link)
-    response = _task_response(task, update, links)
-    _commit_and_notify(db, notification, assignee, task, data.due_date)
+    response = _task_response(db, task, update, links)
+    _commit_and_notify(db, notifications, assignees, task, data.due_date)
     return response
 
 
@@ -309,19 +351,26 @@ def update_workspace_task(
     principal: Principal,
     request: Request,
 ) -> Task:
-    """Allow Leads and Admins to edit task details, assignee, priority, schedule, or visibility."""
-    if not ({'Lead', 'Admin'} & principal.roles):
-        raise HTTPException(403, 'Lead or Admin role required')
-
+    """Allow a current assignee to edit task details, including reassignment."""
     actor = _active_creator(db, principal)
-    task = db.get(TaskRecord, task_id)
+    task = db.scalar(select(TaskRecord).where(TaskRecord.id == task_id).with_for_update())
     if task is None:
         raise HTTPException(404, 'Task not found')
 
+    assignment_rows = db.scalars(
+        select(TaskAssigneeRecord)
+        .where(TaskAssigneeRecord.task_id == task.id)
+        .order_by(TaskAssigneeRecord.user_id)
+        .with_for_update()
+    ).all()
+    current_assignee_ids = {row.user_id for row in assignment_rows}
+    current_assignee_ids.add(task.assigned_to_id)
+    if actor.id not in current_assignee_ids:
+        raise HTTPException(403, 'Only a current task assignee can edit task details')
+
     fields = data.model_fields_set
     changed_details: list[str] = []
-    previous_assignee_id = task.assigned_to_id
-    reassigned_to: Profile | None = None
+    newly_assigned: list[Profile] = []
 
     if 'title' in fields:
         if data.title is None or not data.title.strip():
@@ -337,17 +386,20 @@ def update_workspace_task(
             changed_details.append('Description updated')
             task.description = cleaned_desc
 
-    if 'assigned_to_id' in fields and data.assigned_to_id is not None:
-        try:
-            assignee_uuid = UUID(data.assigned_to_id)
-        except ValueError:
-            raise HTTPException(422, 'Choose a valid task assignee') from None
-        assignee = _active_assignee(db, assignee_uuid)
-        if assignee.id != task.assigned_to_id:
-            changed_details.append(f'Assignee: {task.assigned_to_name} → {assignee.name}')
-            task.assigned_to_id = assignee.id
-            task.assigned_to_name = assignee.name
-            reassigned_to = assignee
+    if 'assigned_to_ids' in fields or ('assigned_to_id' in fields and data.assigned_to_id is not None):
+        assignees = _resolve_assignees(db, data.assigned_to_ids, data.assigned_to_id)
+        new_ids = {user.id for user in assignees}
+        if new_ids != current_assignee_ids:
+            old_profiles = db.scalars(select(Profile).where(Profile.id.in_(current_assignee_ids))).all()
+            old_names = ', '.join(profile.name for profile in old_profiles) or task.assigned_to_name
+            new_names = ', '.join(profile.name for profile in assignees)
+            changed_details.append(f'Assignees: {old_names} → {new_names}')
+            newly_assigned = [profile for profile in assignees if profile.id not in current_assignee_ids]
+            for row in assignment_rows:
+                db.delete(row)
+            db.add_all([TaskAssigneeRecord(task_id=task.id, user_id=user.id) for user in assignees])
+            task.assigned_to_id = assignees[0].id
+            task.assigned_to_name = assignees[0].name
 
     if 'priority' in fields and data.priority is not None:
         if data.priority.value != task.priority:
@@ -380,7 +432,7 @@ def update_workspace_task(
             changed_details.append(f'Visibility: {old_vis} → {new_vis}')
             task.is_hidden = data.is_hidden
 
-    notification: NotificationRecord | None = None
+    notifications: list[NotificationRecord] = []
     if changed_details:
         changes_summary = '; '.join(changed_details)
         task.updated_at = datetime.now(timezone.utc)
@@ -403,19 +455,21 @@ def update_workspace_task(
                 ip_address=request.client.host if request.client else None,
             )
         )
-        is_reassigned = reassigned_to is not None and reassigned_to.id != previous_assignee_id
-        notification = NotificationRecord(
-            user_id=task.assigned_to_id,
-            event_type='task_assigned' if is_reassigned else 'task_updated',
-            title='Task assigned to you' if is_reassigned else f'Task updated: {task.title}',
-            message=(
-                f'{actor.name} assigned "{task.title}" to you ({changes_summary}).'
-                if is_reassigned
-                else f'{actor.name} updated your task "{task.title}": {changes_summary}.'
-            ),
-            link_url='/tasks',
-        )
-        db.add(notification)
+        current_ids = new_ids if 'assigned_to_ids' in fields or ('assigned_to_id' in fields and data.assigned_to_id is not None) else current_assignee_ids
+        for user_id in current_ids:
+            is_newly_assigned = user_id in {profile.id for profile in newly_assigned}
+            notifications.append(NotificationRecord(
+                user_id=user_id,
+                event_type='task_assigned' if is_newly_assigned else 'task_updated',
+                title='Task assigned to you' if is_newly_assigned else f'Task updated: {task.title}',
+                message=(
+                    f'{actor.name} assigned "{task.title}" to you ({changes_summary}).'
+                    if is_newly_assigned
+                    else f'{actor.name} updated your task "{task.title}": {changes_summary}.'
+                ),
+                link_url='/tasks',
+            ))
+        db.add_all(notifications)
 
         try:
             db.commit()
@@ -432,8 +486,140 @@ def update_workspace_task(
             .order_by(TaskUpdateRecord.created_at)
         ).all()
     )
-    response = _build_task_response(task, updates, links)
-    if notification is not None and reassigned_to is not None:
-        db.refresh(notification)
-        _commit_and_notify(db, notification, reassigned_to, task, task.due_date)
+    response = _build_task_response(db, task, updates, links)
+    if notifications:
+        for notification in notifications:
+            db.refresh(notification)
+    if notifications and newly_assigned:
+        assignment_notifications = [n for n in notifications if n.event_type == 'task_assigned']
+        _commit_and_notify(db, assignment_notifications, newly_assigned, task, task.due_date)
     return response
+
+
+def _assignee_ids(db: Session, task: TaskRecord) -> set[UUID]:
+    ids = set(db.scalars(
+        select(TaskAssigneeRecord.user_id).where(TaskAssigneeRecord.task_id == task.id)
+    ).all())
+    ids.add(task.assigned_to_id)
+    return ids
+
+
+def _task_visible(db: Session, task: TaskRecord, principal: Principal) -> bool:
+    if not task.is_hidden or {'Lead', 'Admin'} & principal.roles or task.assigned_by_id == principal.id:
+        return True
+    return principal.id in _assignee_ids(db, task)
+
+
+def _task_detail_response(db: Session, task: TaskRecord) -> Task:
+    links = list(db.scalars(select(TaskLinkRecord).where(TaskLinkRecord.task_id == task.id)).all())
+    updates = list(db.scalars(
+        select(TaskUpdateRecord)
+        .where(TaskUpdateRecord.task_id == task.id)
+        .order_by(TaskUpdateRecord.created_at, TaskUpdateRecord.id)
+    ).all())
+    return _build_task_response(db, task, updates, links)
+
+
+def list_workspace_tasks(db: Session, principal: Principal, view: str = 'all', status: str | None = None) -> list[Task]:
+    statement = select(TaskRecord)
+    if not ({'Lead', 'Admin'} & principal.roles):
+        assigned_to_user = select(TaskAssigneeRecord.id).where(
+            TaskAssigneeRecord.task_id == TaskRecord.id,
+            TaskAssigneeRecord.user_id == principal.id,
+        ).exists()
+        statement = statement.where(
+            (TaskRecord.is_hidden.is_(False))
+            | (TaskRecord.assigned_by_id == principal.id)
+            | assigned_to_user
+        )
+    rows = db.scalars(statement.order_by(TaskRecord.created_at.desc(), TaskRecord.id.desc())).all()
+    today = datetime.now(timezone.utc).date()
+    result: list[Task] = []
+    for row in rows:
+        if status and row.status.casefold() != status.casefold():
+            continue
+        if view == 'new' and row.status != TaskStatus.NEW.value:
+            continue
+        if view == 'open' and row.status not in {TaskStatus.NEW.value, TaskStatus.IN_PROGRESS.value, TaskStatus.BLOCKED.value}:
+            continue
+        if view == 'completed' and row.status != TaskStatus.DONE.value:
+            continue
+        if view == 'my_tasks' and principal.id not in _assignee_ids(db, row):
+            continue
+        if view in {'due_soon', 'overdue'}:
+            if row.status == TaskStatus.DONE.value or row.due_date is None:
+                continue
+            days = (row.due_date - today).days
+            if (view == 'due_soon' and not 0 <= days <= 2) or (view == 'overdue' and days >= 0):
+                continue
+        result.append(_task_detail_response(db, row))
+    return result
+
+
+def get_workspace_task(db: Session, task_id: UUID, principal: Principal) -> Task | None:
+    task = db.get(TaskRecord, task_id)
+    if task is None or not _task_visible(db, task, principal):
+        return None
+    return _task_detail_response(db, task)
+
+
+def _can_change_task(db: Session, task: TaskRecord, principal: Principal) -> bool:
+    return principal.id in _assignee_ids(db, task)
+
+
+def update_workspace_task_status(db: Session, task_id: UUID, data, principal: Principal) -> Task:
+    task = db.scalar(select(TaskRecord).where(TaskRecord.id == task_id).with_for_update())
+    if task is None or not _task_visible(db, task, principal):
+        raise HTTPException(404, 'Task not found or access restricted')
+    if not _can_change_task(db, task, principal):
+        raise HTTPException(403, 'You cannot change this task\'s status')
+
+    old_status = task.status
+    task.status = data.status.value
+    task.updated_at = datetime.now(timezone.utc)
+    if data.status == TaskStatus.BLOCKED:
+        task.blocker_reason = data.blocker_reason
+    elif data.status == TaskStatus.DONE:
+        task.completion_note = data.completion_note
+        task.completion_result = data.completion_result
+        task.completed_at = datetime.now(timezone.utc)
+        task.blocker_reason = None
+    else:
+        task.blocker_reason = None
+    db.add(TaskUpdateRecord(
+        task_id=task.id,
+        user_id=principal.id,
+        user_name=principal.name,
+        update_type='STATUS_CHANGE',
+        old_status=old_status,
+        new_status=task.status,
+        comment=f'Status changed from {old_status} to {task.status}' + (
+            f': {data.completion_note}' if data.completion_note else ''
+        ),
+    ))
+    db.commit()
+    return _task_detail_response(db, task)
+
+
+def add_workspace_task_comment(db: Session, task_id: UUID, comment: str, principal: Principal) -> TaskUpdate:
+    task = db.scalar(select(TaskRecord).where(TaskRecord.id == task_id).with_for_update())
+    if task is None or not _task_visible(db, task, principal):
+        raise HTTPException(404, 'Task not found or access restricted')
+    if not _can_change_task(db, task, principal):
+        raise HTTPException(403, 'You cannot comment on this task')
+    update = TaskUpdateRecord(
+        task_id=task.id,
+        user_id=principal.id,
+        user_name=principal.name,
+        update_type='COMMENT',
+        comment=comment,
+    )
+    task.updated_at = datetime.now(timezone.utc)
+    db.add(update)
+    db.commit()
+    db.refresh(update)
+    return TaskUpdate(
+        id=str(update.id), task_id=str(task.id), user_id=str(update.user_id),
+        user_name=update.user_name, update_type=update.update_type,
+        comment=update.comment, created_at=update.created_at,
+    )

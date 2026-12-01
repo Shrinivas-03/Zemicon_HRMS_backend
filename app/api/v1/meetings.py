@@ -25,6 +25,7 @@ from app.models import (
     MeetingLink,
     Profile,
     Role,
+    UserAccount,
     UserRole,
 )
 from app.schemas.meetings import MeetingUpsert
@@ -370,9 +371,10 @@ def _list_item_json(meeting: Meeting, people: dict[UUID, Profile], attendee_coun
 def list_participants(user: Principal = Depends(get_principal), db: Session = Depends(get_db)):
     rows = db.execute(
         select(Profile, Role.name)
+        .join(UserAccount, UserAccount.id == Profile.id)
         .outerjoin(UserRole, UserRole.user_id == Profile.id)
         .outerjoin(Role, Role.id == UserRole.role_id)
-        .where(Profile.is_active.is_(True))
+        .where(Profile.is_active.is_(True), UserAccount.is_active.is_(True))
         .order_by(Profile.name)
     ).all()
     entries: dict[UUID, dict] = {}

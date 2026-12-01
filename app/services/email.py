@@ -139,6 +139,27 @@ def send_task_daily_reminder_email(*, recipient: str, full_name: str, task_title
     _send_email(recipient, f'Daily Reminder: "{task_title}" is pending', text, html)
 
 
+def send_daily_update_reminder_email(*, recipient: str, full_name: str, work_date: str) -> None:
+    """Remind an employee to submit an update without including update content."""
+    name = full_name or 'there'
+    safe_name, safe_date = escape(name), escape(work_date)
+    text = (
+        f'Hello {name},\n\n'
+        f'This is a reminder to submit your Daily Update for {work_date}.\n\n'
+        'Sign in to Zemicon Workspace to add your completed work, plans, and blockers.'
+    )
+    html = (
+        '<div style="font-family:Arial,sans-serif;max-width:560px;margin:auto;color:#211b35;padding:20px;'
+        'border:1px solid #eee;border-radius:12px">'
+        '<h2 style="color:#3025a9;margin-top:0">Daily Update reminder</h2>'
+        f'<p>Hello <b>{safe_name}</b>,</p>'
+        f'<p>Please submit your Daily Update for <b>{safe_date}</b>.</p>'
+        '<p>Sign in to Zemicon Workspace to record your completed work, plans, and blockers.</p>'
+        '</div>'
+    )
+    _send_email(recipient, 'Reminder: Submit your Zemicon Daily Update', text, html)
+
+
 def send_task_overdue_lead_alert(*, recipient: str, lead_name: str, assignee_name: str,
                                  task_title: str, due_date: str) -> None:
     name = lead_name or 'Lead'

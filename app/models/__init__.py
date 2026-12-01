@@ -84,6 +84,19 @@ class DailyUpdate(Base):
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), onupdate=func.now())
 
 
+class DailyUpdateReminderDelivery(Base):
+    __tablename__ = 'daily_update_reminder_deliveries'
+    __table_args__ = (UniqueConstraint('user_id', 'work_date', name='uq_daily_update_reminders_user_date'),)
+
+    id: Mapped[UUID] = mapped_column(primary_key=True, default=uuid4)
+    user_id: Mapped[UUID] = mapped_column(ForeignKey('profiles.id', ondelete='CASCADE'), nullable=False)
+    work_date: Mapped[date] = mapped_column(Date, nullable=False)
+    status: Mapped[str] = mapped_column(String(20), nullable=False, default='claimed', server_default='claimed')
+    failure_reason: Mapped[str | None] = mapped_column(Text)
+    claimed_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+    finished_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+
+
 class Profile(Base):
     __tablename__ = 'profiles'
 
@@ -342,6 +355,19 @@ class TaskRecord(Base):
     completed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+
+
+class TaskAssigneeRecord(Base):
+    __tablename__ = 'task_assignees'
+    __table_args__ = (
+        UniqueConstraint('task_id', 'user_id', name='uq_task_assignees_task_user'),
+        Index('ix_task_assignees_user_id', 'user_id'),
+    )
+
+    id: Mapped[UUID] = mapped_column(primary_key=True, default=uuid4)
+    task_id: Mapped[UUID] = mapped_column(ForeignKey('tasks.id', ondelete='CASCADE'), nullable=False)
+    user_id: Mapped[UUID] = mapped_column(ForeignKey('profiles.id', ondelete='CASCADE'), nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
 
 
 class TaskLinkRecord(Base):

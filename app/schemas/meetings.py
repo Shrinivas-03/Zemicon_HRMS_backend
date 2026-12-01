@@ -89,7 +89,8 @@ class TaskLinkInput(InputModel):
 class ActionPointTaskCreate(InputModel):
     title: str = Field(min_length=1, max_length=200)
     description: str = Field(min_length=10, max_length=5000)
-    assigned_to_id: UUID
+    assigned_to_id: UUID | None = None
+    assigned_to_ids: list[UUID] | None = Field(default=None, min_length=1, max_length=100)
     priority: MeetingPriority = 'Medium'
     start_date: date | None = None
     due_date: date
@@ -99,6 +100,11 @@ class ActionPointTaskCreate(InputModel):
 
     @model_validator(mode='after')
     def validate_task(self):
+        if not self.assigned_to_ids and self.assigned_to_id is None:
+            raise ValueError('Choose at least one task assignee')
+        assignee_ids = self.assigned_to_ids or [self.assigned_to_id]
+        if len(set(assignee_ids)) != len(assignee_ids):
+            raise ValueError('A task assignee can only be listed once')
         if self.start_date and self.due_date < self.start_date:
             raise ValueError('Task due date cannot be before its start date')
         if not self.visibility_confirmed:

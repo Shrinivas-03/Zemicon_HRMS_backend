@@ -18,6 +18,7 @@ from app.models import (
     Profile,
     Role,
     TaskRecord,
+    TaskAssigneeRecord,
     UserRole,
 )
 
@@ -64,7 +65,12 @@ def dashboard_summary(
         leave_scope = true()
         meeting_scope = true()
     else:
-        task_scope = TaskRecord.assigned_to_id == user.id
+        task_scope = exists(
+            select(TaskAssigneeRecord.id).where(
+                TaskAssigneeRecord.task_id == TaskRecord.id,
+                TaskAssigneeRecord.user_id == user.id,
+            )
+        ) | (TaskRecord.assigned_to_id == user.id)
         leave_scope = LeaveRequest.employee_id == user.id
         public_meeting = and_(
             Meeting.status == "Published",

@@ -166,6 +166,26 @@ CREATE TABLE IF NOT EXISTS public.tasks (
     updated_at TIMESTAMPTZ DEFAULT NOW()
 );
 
+CREATE TABLE IF NOT EXISTS public.task_assignees (
+    id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
+    task_id UUID NOT NULL REFERENCES public.tasks(id) ON DELETE CASCADE,
+    user_id UUID NOT NULL REFERENCES public.profiles(id) ON DELETE CASCADE,
+    created_at TIMESTAMPTZ DEFAULT NOW(),
+    CONSTRAINT uq_task_assignees_task_user UNIQUE (task_id, user_id)
+);
+CREATE INDEX IF NOT EXISTS ix_task_assignees_user_id ON public.task_assignees(user_id);
+
+CREATE TABLE IF NOT EXISTS public.daily_update_reminder_deliveries (
+    id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
+    user_id UUID NOT NULL REFERENCES public.profiles(id) ON DELETE CASCADE,
+    work_date DATE NOT NULL,
+    status TEXT NOT NULL DEFAULT 'claimed',
+    failure_reason TEXT,
+    claimed_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    finished_at TIMESTAMPTZ,
+    CONSTRAINT uq_daily_update_reminders_user_date UNIQUE (user_id, work_date)
+);
+
 CREATE TABLE IF NOT EXISTS public.task_links (
     id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
     task_id UUID NOT NULL REFERENCES public.tasks(id) ON DELETE CASCADE,
@@ -273,7 +293,6 @@ DECLARE
     tbls text[] := ARRAY[
         'profiles', 'roles', 'user_roles', 'invitations', 'audit_logs',
         'leave_policies', 'leave_requests', 'attendance_daily_summaries',
-        'tasks', 'task_links', 'task_updates',
         'meetings', 'meeting_attendees', 'meeting_agenda_items', 'action_points',
         'notifications', 'job_runs'
     ];
@@ -318,3 +337,27 @@ END $$;
 
 REVOKE ALL PRIVILEGES ON TABLE public.attendance_entries FROM PUBLIC;
 REVOKE ALL PRIVILEGES ON TABLE public.attendance_entries FROM anon, authenticated;
+
+-- Task data is served only through the authenticated FastAPI layer. This must
+-- follow the global grants above so rerunning this bootstrap stays restrictive.
+ALTER TABLE public.tasks ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.task_links ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.task_updates ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.task_assignees ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.daily_update_reminder_deliveries ENABLE ROW LEVEL SECURITY;
+DO $$
+DECLARE
+    tbl text;
+    policy_name text;
+BEGIN
+    FOREACH tbl IN ARRAY ARRAY['tasks', 'task_links', 'task_updates', 'task_assignees', 'daily_update_reminder_deliveries'] LOOP
+        FOR policy_name IN
+            SELECT policyname FROM pg_policies
+            WHERE schemaname = 'public' AND tablename = tbl
+        LOOP
+            EXECUTE format('DROP POLICY IF EXISTS %I ON public.%I', policy_name, tbl);
+        END LOOP;
+        EXECUTE format('REVOKE ALL PRIVILEGES ON TABLE public.%I FROM PUBLIC', tbl);
+        EXECUTE format('REVOKE ALL PRIVILEGES ON TABLE public.%I FROM anon, authenticated', tbl);
+    END LOOP;
+END $$;

@@ -4,14 +4,14 @@ import asyncio
 from datetime import date, datetime, timedelta
 import logging
 from uuid import UUID
-from zoneinfo import ZoneInfo
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from app.core.config import get_settings
 from app.db.session import SessionLocal
-from app.models import Profile, Role, TaskRecord, UserRole
+from app.models import Profile, Role, TaskAssigneeRecord, TaskRecord, UserRole
 from app.services.email import (
     send_task_daily_reminder_email,
     send_task_overdue_lead_alert,
@@ -55,8 +55,17 @@ def process_task_reminders(db: Session) -> dict[str, int]:
     overdue_alerts_sent = 0
 
     for task in active_tasks:
-        assignee = db.get(Profile, task.assigned_to_id)
-        if not assignee or not assignee.is_active or not assignee.email:
+        assignees = db.scalars(
+            select(Profile)
+            .join(TaskAssigneeRecord, TaskAssigneeRecord.user_id == Profile.id)
+            .where(TaskAssigneeRecord.task_id == task.id)
+            .order_by(TaskAssigneeRecord.created_at, Profile.id)
+        ).all()
+        if not assignees:
+            primary = db.get(Profile, task.assigned_to_id)
+            assignees = [primary] if primary else []
+        assignees = [assignee for assignee in assignees if assignee.is_active and assignee.email]
+        if not assignees:
             continue
 
         due_date_str = task.due_date.isoformat() if task.due_date else 'No due date set'
@@ -74,43 +83,46 @@ def process_task_reminders(db: Session) -> dict[str, int]:
         else:
             days_left_str = "Open / Ongoing"
 
-        try:
-            send_task_daily_reminder_email(
-                recipient=assignee.email,
-                full_name=assignee.name,
-                task_title=task.title,
-                due_date=due_date_str,
-                days_left_str=days_left_str,
-            )
-            reminders_sent += 1
-            logger.info("Sent daily reminder for task %s to %s", task.id, assignee.email)
-        except Exception:
-            logger.exception("Failed to send daily reminder for task %s to %s", task.id, assignee.email)
+        for assignee in assignees:
+            try:
+                send_task_daily_reminder_email(
+                    recipient=assignee.email,
+                    full_name=assignee.name,
+                    task_title=task.title,
+                    due_date=due_date_str,
+                    days_left_str=days_left_str,
+                )
+                reminders_sent += 1
+                logger.info("Sent daily reminder for task %s to %s", task.id, assignee.email)
+            except Exception:
+                logger.exception("Failed to send daily reminder for task %s to %s", task.id, assignee.email)
 
         # 2. If overdue, notify the lead / creator
         if is_overdue:
-            leads = _find_leads_for_assignee(db, assignee.id)
-            # Also notify the person who assigned the task if they are different from assignee
-            assigner = db.get(Profile, task.assigned_by_id)
-            if assigner and assigner.is_active and assigner.id != assignee.id:
-                if assigner.id not in {l.id for l in leads}:
-                    leads.append(assigner)
+            notified: set[UUID] = set()
+            for assignee in assignees:
+                leads = _find_leads_for_assignee(db, assignee.id)
+                assigner = db.get(Profile, task.assigned_by_id)
+                if assigner and assigner.is_active and assigner.id != assignee.id:
+                    if assigner.id not in {lead.id for lead in leads}:
+                        leads.append(assigner)
 
-            for lead in leads:
-                if not lead.email or lead.id == assignee.id:
-                    continue
-                try:
-                    send_task_overdue_lead_alert(
-                        recipient=lead.email,
-                        lead_name=lead.name,
-                        assignee_name=assignee.name,
-                        task_title=task.title,
-                        due_date=due_date_str,
-                    )
-                    overdue_alerts_sent += 1
-                    logger.info("Sent overdue alert for task %s to lead %s", task.id, lead.email)
-                except Exception:
-                    logger.exception("Failed to send overdue alert for task %s to lead %s", task.id, lead.email)
+                for lead in leads:
+                    if not lead.email or lead.id == assignee.id or lead.id in notified:
+                        continue
+                    notified.add(lead.id)
+                    try:
+                        send_task_overdue_lead_alert(
+                            recipient=lead.email,
+                            lead_name=lead.name,
+                            assignee_name=assignee.name,
+                            task_title=task.title,
+                            due_date=due_date_str,
+                        )
+                        overdue_alerts_sent += 1
+                        logger.info("Sent overdue alert for task %s to lead %s", task.id, lead.email)
+                    except Exception:
+                        logger.exception("Failed to send overdue alert for task %s to lead %s", task.id, lead.email)
 
     return {"reminders_sent": reminders_sent, "overdue_alerts_sent": overdue_alerts_sent}
 
@@ -159,6 +171,37 @@ async def task_reminder_scheduler_loop() -> None:
         except Exception:
             logger.exception("Unexpected error in task reminder scheduler loop. Retrying in 60s...")
             await asyncio.sleep(60)
+
+
+async def daily_update_reminder_scheduler_loop() -> None:
+    """Send the daily update reminder at 18:00 local time, including catch-up."""
+    try:
+        tz = ZoneInfo(get_settings().app_timezone or 'Asia/Kolkata')
+    except ZoneInfoNotFoundError:
+        tz = ZoneInfo('Asia/Kolkata')
+    processed_today: date | None = None
+    logger.info('Daily update reminder scheduler started. Timezone: %s', tz)
+
+    while True:
+        now = datetime.now(tz)
+        cutoff = now.replace(hour=18, minute=0, second=0, microsecond=0)
+        if now >= cutoff and processed_today != now.date():
+            db = SessionLocal()
+            try:
+                from app.services.daily_update_reminders import process_daily_update_reminders
+
+                stats = process_daily_update_reminders(db, now.date())
+                processed_today = now.date()
+                logger.info('Daily update reminders processed for %s: %s', now.date(), stats)
+            except Exception:
+                logger.exception('Daily update reminder run failed; retrying shortly')
+                await asyncio.sleep(60)
+            finally:
+                db.close()
+            continue
+
+        next_run = cutoff if now < cutoff else (cutoff + timedelta(days=1))
+        await asyncio.sleep(max(1, (next_run - now).total_seconds()))
 
 
 async def attendance_finalization_scheduler_loop() -> None:

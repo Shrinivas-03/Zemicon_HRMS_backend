@@ -46,6 +46,8 @@ class Task(BaseModel):
     assigned_by_name: str
     assigned_to_id: str
     assigned_to_name: str
+    assigned_to_ids: List[str] = Field(default_factory=list)
+    assigned_to_names: List[str] = Field(default_factory=list)
     priority: TaskPriority = TaskPriority.MEDIUM
     status: TaskStatus = TaskStatus.NEW
     start_date: Optional[str] = None
@@ -55,27 +57,31 @@ class Task(BaseModel):
     completion_note: Optional[str] = None
     completion_result: Optional[str] = None
     completed_at: Optional[datetime] = None
-    links: List[TaskLink] = []
-    updates: List[TaskUpdate] = []
+    links: List[TaskLink] = Field(default_factory=list)
+    updates: List[TaskUpdate] = Field(default_factory=list)
     created_at: datetime = Field(default_factory=datetime.utcnow)
     updated_at: datetime = Field(default_factory=datetime.utcnow)
 
 class TaskCreateRequest(BaseModel):
     title: str
     description: Optional[str] = ""
-    assigned_to_id: str
-    assigned_to_name: str
+    assigned_to_id: Optional[str] = None
+    assigned_to_name: Optional[str] = None
+    assigned_to_ids: Optional[List[str]] = Field(default=None, min_length=1, max_length=100)
+    assigned_to_names: Optional[List[str]] = None
     priority: TaskPriority = TaskPriority.MEDIUM
     start_date: Optional[str] = None
     due_date: Optional[str] = None
     is_hidden: bool = False
-    links: Optional[List[dict]] = []
+    links: Optional[List[dict]] = Field(default_factory=list)
 
 class TaskUpdateRequest(BaseModel):
     title: Optional[str] = None
     description: Optional[str] = None
     assigned_to_id: Optional[str] = None
     assigned_to_name: Optional[str] = None
+    assigned_to_ids: Optional[List[str]] = Field(default=None, min_length=1, max_length=100)
+    assigned_to_names: Optional[List[str]] = None
     priority: Optional[TaskPriority] = None
     start_date: Optional[str] = None
     due_date: Optional[str] = None

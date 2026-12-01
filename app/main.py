@@ -8,8 +8,7 @@ from uuid import UUID
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
-from app.schemas.tasks import Task, TaskCreateRequest, TaskUpdateRequest, TaskStatusChangeRequest, TaskCommentRequest, TaskStatus, UserProfile, UserRole as TaskUserRole
-from app.task_store import store
+from app.schemas.tasks import Task, TaskCreateRequest, TaskUpdateRequest, TaskStatusChangeRequest, TaskCommentRequest, TaskStatus
 from app.api.v1.leave import router as leave_router
 from app.api.v1.access import router as access_router
 from app.api.v1.auth import router as auth_router
@@ -23,8 +22,21 @@ from app.api.dependencies import Principal, get_principal, require_admin, requir
 from app.core.config import get_settings
 from app.db.session import get_db
 from app.schemas.meetings import ActionPointTaskCreate
-from app.services.tasks import create_task_from_action_point, create_workspace_task, update_workspace_task
-from app.services.scheduler import task_reminder_scheduler_loop, process_task_reminders, attendance_finalization_scheduler_loop
+from app.services.tasks import (
+    add_workspace_task_comment,
+    create_task_from_action_point,
+    create_workspace_task,
+    get_workspace_task,
+    list_workspace_tasks,
+    update_workspace_task,
+    update_workspace_task_status,
+)
+from app.services.scheduler import (
+    attendance_finalization_scheduler_loop,
+    daily_update_reminder_scheduler_loop,
+    process_task_reminders,
+    task_reminder_scheduler_loop,
+)
 from app.models import AuditLog, Profile, Role, UserRole
 
 
@@ -32,12 +44,14 @@ from app.models import AuditLog, Profile, Role, UserRole
 async def lifespan(app: FastAPI):
     # Start background scheduled workers (Section 4.3 & 9.1)
     reminder_task = asyncio.create_task(task_reminder_scheduler_loop())
+    daily_update_reminder_task = asyncio.create_task(daily_update_reminder_scheduler_loop())
     attendance_task = asyncio.create_task(attendance_finalization_scheduler_loop())
     yield
     reminder_task.cancel()
+    daily_update_reminder_task.cancel()
     attendance_task.cancel()
     try:
-        await asyncio.gather(reminder_task, attendance_task, return_exceptions=True)
+        await asyncio.gather(reminder_task, daily_update_reminder_task, attendance_task, return_exceptions=True)
     except asyncio.CancelledError:
         pass
 
@@ -105,80 +119,27 @@ def trigger_task_reminders_now(
 
 
 
-def get_current_user(principal: Principal = Depends(get_principal)) -> UserProfile:
-    # Convert authenticated, database-backed roles for the legacy task store.
-    role = TaskUserRole.ADMIN if 'Admin' in principal.roles else TaskUserRole.LEAD if 'Lead' in principal.roles else TaskUserRole.EMPLOYEE
-    return UserProfile(id=str(principal.id), name=principal.name, email=principal.email, role=role)
-
-
-def _can_change_task(task: Task, principal: Principal) -> bool:
-    if {'Admin', 'Lead'} & principal.roles:
-        return True
-    return task.assigned_to_id == str(principal.id)
-
-
 @app.get("/health")
 async def health() -> dict[str, str]:
     return {"status": "ok"}
 
 
 @app.get("/api/v1/tasks", response_model=List[Task])
-async def list_tasks(
+def list_tasks(
     view: str = "all",
     status: str | None = None,
-    current_user: UserProfile = Depends(get_current_user),
+    principal: Principal = Depends(get_principal),
+    db: Session = Depends(get_db),
 ):
-    tasks = store.get_tasks_for_user(current_user.id, current_user.role)
-    today = date.today()
-
-    filtered = []
-    for t in tasks:
-        if status and t.status.value.lower() != str(status).lower():
-            continue
-
-        if view == "new":
-            if t.status != TaskStatus.NEW:
-                continue
-        elif view == "open":
-            if t.status not in [TaskStatus.NEW, TaskStatus.IN_PROGRESS, TaskStatus.BLOCKED]:
-                continue
-        elif view == "completed":
-            if t.status != TaskStatus.DONE:
-                continue
-        elif view == "due_soon":
-            if t.status == TaskStatus.DONE or not t.due_date:
-                continue
-            try:
-                due = datetime.strptime(t.due_date, "%Y-%m-%d").date()
-                diff = (due - today).days
-                if not (0 <= diff <= 2):
-                    continue
-            except Exception:
-                continue
-        elif view == "overdue":
-            if t.status == TaskStatus.DONE or not t.due_date:
-                continue
-            try:
-                due = datetime.strptime(t.due_date, "%Y-%m-%d").date()
-                if due >= today:
-                    continue
-            except Exception:
-                continue
-        elif view == "my_tasks":
-            if t.assigned_to_id != current_user.id and t.assigned_by_id != current_user.id:
-                continue
-
-        filtered.append(t)
-
-    return filtered
+    return list_workspace_tasks(db, principal, view=view, status=status)
 
 
 @app.get("/api/v1/tasks/summary")
-async def tasks_summary(
-    current_user: UserProfile = Depends(get_current_user),
+def tasks_summary(
+    principal: Principal = Depends(get_principal),
+    db: Session = Depends(get_db),
 ):
-    tasks = store.get_tasks_for_user(current_user.id, current_user.role)
-    today = date.today()
+    tasks = list_workspace_tasks(db, principal)
 
     total = len(tasks)
     open_count = 0
@@ -198,6 +159,7 @@ async def tasks_summary(
         if t.status != TaskStatus.DONE and t.due_date:
             try:
                 due = datetime.strptime(t.due_date, "%Y-%m-%d").date()
+                today = date.today()
                 if due < today:
                     overdue_count += 1
                 elif 0 <= (due - today).days <= 2:
@@ -237,11 +199,12 @@ def create_task_from_mom_action_point(
 
 
 @app.get("/api/v1/tasks/{task_id}", response_model=Task)
-async def get_task_details(
-    task_id: str,
-    current_user: UserProfile = Depends(get_current_user),
+def get_task_details(
+    task_id: UUID,
+    principal: Principal = Depends(get_principal),
+    db: Session = Depends(get_db),
 ):
-    task = store.get_task_by_id(task_id, current_user.id, current_user.role)
+    task = get_workspace_task(db, task_id, principal)
     if not task:
         raise HTTPException(status_code=404, detail="Task not found or access restricted")
     return task
@@ -252,26 +215,19 @@ def update_task_details(
     task_id: UUID,
     req: TaskUpdateRequest,
     request: Request,
-    principal: Principal = Depends(require_lead_or_admin),
+    principal: Principal = Depends(get_principal),
     db: Session = Depends(get_db),
 ):
     return update_workspace_task(db, task_id, req, principal, request)
 
 
 @app.patch("/api/v1/tasks/{task_id}/status", response_model=Task)
-async def update_status(
-    task_id: str,
+def update_status(
+    task_id: UUID,
     req: TaskStatusChangeRequest,
     principal: Principal = Depends(get_principal),
     db: Session = Depends(get_db),
 ):
-    current_user = get_current_user(principal)
-    task = store.get_task_by_id(task_id, current_user.id, current_user.role)
-    if not task:
-        raise HTTPException(status_code=404, detail="Task not found or access restricted")
-    if not _can_change_task(task, principal):
-        raise HTTPException(status_code=403, detail="You cannot change this task's status")
-
     if req.status == TaskStatus.DONE:
         if not req.completion_note or not req.completion_note.strip():
             raise HTTPException(status_code=400, detail="Mandatory completion note required when marking task as Done.")
@@ -282,23 +238,17 @@ async def update_status(
         if not req.blocker_reason or not req.blocker_reason.strip():
             raise HTTPException(status_code=400, detail="Issue or blocker details required when changing status to Blocked.")
 
-    return store.update_task_status(task, req, current_user)
+    return update_workspace_task_status(db, task_id, req, principal)
 
 
 @app.post("/api/v1/tasks/{task_id}/comments")
-async def add_task_comment(
-    task_id: str,
+def add_task_comment(
+    task_id: UUID,
     req: TaskCommentRequest,
     principal: Principal = Depends(get_principal),
+    db: Session = Depends(get_db),
 ):
-    current_user = get_current_user(principal)
-    task = store.get_task_by_id(task_id, current_user.id, current_user.role)
-    if not task:
-        raise HTTPException(status_code=404, detail="Task not found or access restricted")
-    if not _can_change_task(task, principal):
-        raise HTTPException(status_code=403, detail="You cannot comment on this task")
-
     if not req.comment.strip():
         raise HTTPException(status_code=400, detail="Comment cannot be empty")
 
-    return store.add_comment(task, req.comment, current_user)
+    return add_workspace_task_comment(db, task_id, req.comment, principal)
