@@ -252,7 +252,7 @@ def complete_attendance_challenge(db: Session, token: str, location: dict) -> di
 
 
 def _attendance_location(latitude: float | None, longitude: float | None, accuracy_meters: float | None) -> dict | None:
-    if latitude is None or longitude is None:
+    if latitude is None or longitude is None or accuracy_meters is None:
         return None
     return {
         "latitude": latitude,
@@ -627,6 +627,12 @@ def get_organization_attendance_overview(
             "status": status,
             "entry_time": e.entry_time.isoformat() if (e and e.entry_time) else None,
             "exit_time": e.exit_time.isoformat() if (e and e.exit_time) else None,
+            "entry_location": _attendance_location(
+                e.entry_latitude, e.entry_longitude, e.entry_accuracy_meters,
+            ) if e else None,
+            "exit_location": _attendance_location(
+                e.exit_latitude, e.exit_longitude, e.exit_accuracy_meters,
+            ) if e else None,
             "working_hours": hours,
             "is_short_hours": False if emp.id in leave_ids or is_weekend else bool(s and s.is_short_hours) or (hours < float(NORMAL_HOURS_REQUIREMENT) and e is not None and e.exit_time is not None),
             "consecutive_short_days": s.consecutive_short_days_count if s else 0,
