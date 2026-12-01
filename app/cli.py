@@ -44,7 +44,7 @@ def grant_admin(email: str) -> None:
         account = db.scalar(select(UserAccount).where(func.lower(UserAccount.email) == normalized_email))
         if not account:
             raise RuntimeError('No accepted local account exists for that email; invite the user and have them accept first')
-        profile = db.get(Profile, account.id)
+        profile = db.scalar(select(Profile).where(Profile.id == account.id).with_for_update())
         if not profile or not profile.is_active or not account.is_active:
             raise RuntimeError('The account is inactive or has no active employee profile')
         admin_role = db.scalar(select(Role).where(func.lower(Role.name) == 'admin'))

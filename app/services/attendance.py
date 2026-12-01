@@ -2,28 +2,37 @@ from __future__ import annotations
 
 from datetime import date, datetime, time, timedelta, timezone
 from decimal import Decimal
+import hashlib
 import logging
+import math
+import secrets
 from uuid import UUID, uuid4
 from zoneinfo import ZoneInfo
 
 from fastapi import HTTPException
-from sqlalchemy import and_, func, or_, select
+from sqlalchemy import and_, delete, func, or_, select
 from sqlalchemy.orm import Session
 
 from app.core.config import get_settings
 from app.models import (
     AttendanceDailySummary,
+    AttendanceChallenge,
     AttendanceEntry,
     LeaveRequest,
     NotificationRecord,
     Profile,
     Role,
+    UserAccount,
     UserRole,
 )
 
 logger = logging.getLogger(__name__)
 
 NORMAL_HOURS_REQUIREMENT = Decimal("9.00")
+ATTENDANCE_CHALLENGE_LIFETIME = timedelta(minutes=2)
+ATTENDANCE_CHALLENGE_RATE_WINDOW = timedelta(minutes=10)
+ATTENDANCE_CHALLENGE_MAX_CREATIONS = 5
+ATTENDANCE_CHALLENGE_RETENTION = timedelta(days=1)
 
 
 def get_current_date(tz_name: str | None = None) -> date:
@@ -34,6 +43,222 @@ def get_current_date(tz_name: str | None = None) -> date:
 def get_current_time(tz_name: str | None = None) -> datetime:
     tz = ZoneInfo(tz_name or get_settings().app_timezone or "Asia/Kolkata")
     return datetime.now(tz)
+
+
+def create_attendance_challenge(db: Session, user_id: UUID, action: str) -> dict:
+    """Create a two-minute one-time QR capability; persist only its SHA-256 digest."""
+    if action not in {"entry", "exit"}:
+        raise HTTPException(422, "Unsupported attendance action")
+
+    now = datetime.now(timezone.utc)
+    # Lock the profile row so concurrent requests for this user cannot all
+    # pass the creation limit before any one of them commits its challenge.
+    profile_id = db.scalar(
+        select(Profile.id).where(Profile.id == user_id).with_for_update()
+    )
+    if profile_id is None:
+        raise HTTPException(404, "Attendance user not found")
+
+    # Challenges are valid for only two minutes. Keep a short audit window,
+    # while deleting stale rows on the indexed expiry column during issuance.
+    db.execute(
+        delete(AttendanceChallenge)
+        .where(AttendanceChallenge.expires_at < now - ATTENDANCE_CHALLENGE_RETENTION)
+        .execution_options(synchronize_session=False)
+    )
+
+    window_start = now - ATTENDANCE_CHALLENGE_RATE_WINDOW
+    recent_count = db.scalar(
+        select(func.count())
+        .select_from(AttendanceChallenge)
+        .where(
+            AttendanceChallenge.user_id == user_id,
+            AttendanceChallenge.created_at >= window_start,
+        )
+    ) or 0
+    if recent_count >= ATTENDANCE_CHALLENGE_MAX_CREATIONS:
+        oldest_creation = db.scalar(
+            select(func.min(AttendanceChallenge.created_at)).where(
+                AttendanceChallenge.user_id == user_id,
+                AttendanceChallenge.created_at >= window_start,
+            )
+        )
+        retry_after = 1
+        if oldest_creation is not None:
+            if oldest_creation.tzinfo is None:
+                oldest_creation = oldest_creation.replace(tzinfo=timezone.utc)
+            retry_after = max(
+                1,
+                math.ceil(
+                    (oldest_creation + ATTENDANCE_CHALLENGE_RATE_WINDOW - now).total_seconds()
+                ),
+            )
+        raise HTTPException(
+            429,
+            "Too many attendance QR codes were created. Wait briefly before trying again.",
+            headers={"Retry-After": str(retry_after)},
+        )
+
+    token = secrets.token_urlsafe(32)
+    challenge = AttendanceChallenge(
+        id=uuid4(),
+        user_id=user_id,
+        action=action,
+        token_hash=hashlib.sha256(token.encode("utf-8")).hexdigest(),
+        expires_at=now + ATTENDANCE_CHALLENGE_LIFETIME,
+        created_at=now,
+    )
+    db.add(challenge)
+    db.commit()
+    return {
+        "id": str(challenge.id),
+        "challenge_token": token,
+        "action": action,
+        "expires_at": challenge.expires_at.isoformat(),
+    }
+
+
+def get_attendance_challenge_status(db: Session, user_id: UUID, challenge_id: UUID) -> dict:
+    challenge = db.scalar(
+        select(AttendanceChallenge).where(
+            AttendanceChallenge.id == challenge_id,
+            AttendanceChallenge.user_id == user_id,
+        )
+    )
+    if challenge is None:
+        raise HTTPException(404, "Attendance QR challenge not found")
+    now = datetime.now(timezone.utc)
+    expires_at = challenge.expires_at
+    if expires_at.tzinfo is None:
+        expires_at = expires_at.replace(tzinfo=timezone.utc)
+    status = "completed" if challenge.consumed_at else "expired" if expires_at <= now else "pending"
+    return {"id": str(challenge.id), "action": challenge.action, "status": status}
+
+
+def _distance_meters(latitude_a: float, longitude_a: float, latitude_b: float, longitude_b: float) -> float:
+    earth_radius_meters = 6_371_000
+    lat_a, lat_b = math.radians(latitude_a), math.radians(latitude_b)
+    delta_lat = math.radians(latitude_b - latitude_a)
+    delta_lon = math.radians(longitude_b - longitude_a)
+    haversine = (
+        math.sin(delta_lat / 2) ** 2
+        + math.cos(lat_a) * math.cos(lat_b) * math.sin(delta_lon / 2) ** 2
+    )
+    return earth_radius_meters * 2 * math.asin(math.sqrt(min(1.0, haversine)))
+
+
+def complete_attendance_challenge(db: Session, token: str, location: dict) -> dict:
+    """Consume a valid QR token and record attendance with a conservative geofence check."""
+    token_hash = hashlib.sha256(token.encode("utf-8")).hexdigest()
+    # Read the immutable owner ID first, then always acquire locks in the
+    # profile -> account -> challenge order. This serializes different live QR
+    # tokens for the same employee and avoids deadlocks with cleanup on issue.
+    challenge_user_id = db.scalar(
+        select(AttendanceChallenge.user_id).where(
+            AttendanceChallenge.token_hash == token_hash
+        )
+    )
+    if challenge_user_id is None:
+        raise HTTPException(404, "This attendance QR code is invalid")
+    profile = db.scalar(
+        select(Profile)
+        .where(Profile.id == challenge_user_id)
+        .with_for_update()
+    )
+    if profile is None:
+        raise HTTPException(404, "This attendance QR code is invalid")
+
+    account = db.scalar(
+        select(UserAccount)
+        .where(UserAccount.id == challenge_user_id)
+        .with_for_update()
+    )
+    if (
+        not profile.is_active
+        or account is None
+        or not account.is_active
+        or profile.email.strip().casefold() != account.email.strip().casefold()
+    ):
+        raise HTTPException(403, "This attendance QR code is no longer valid for this account")
+
+    current_roles = {
+        name.casefold()
+        for name in db.scalars(
+            select(Role.name)
+            .join(UserRole, UserRole.role_id == Role.id)
+            .where(UserRole.user_id == challenge_user_id)
+        ).all()
+    }
+    if "admin" in current_roles or not current_roles.intersection({"employee", "lead"}):
+        raise HTTPException(403, "An active Employee or Lead account is required for attendance")
+
+    challenge = db.scalar(
+        select(AttendanceChallenge)
+        .where(AttendanceChallenge.token_hash == token_hash)
+        .with_for_update()
+    )
+    if challenge is None:
+        raise HTTPException(404, "This attendance QR code is invalid")
+    if challenge.consumed_at is not None:
+        raise HTTPException(410, "This attendance QR code has already been used")
+
+    now = datetime.now(timezone.utc)
+    expires_at = challenge.expires_at
+    if expires_at.tzinfo is None:
+        expires_at = expires_at.replace(tzinfo=timezone.utc)
+    if expires_at <= now:
+        raise HTTPException(410, "This attendance QR code expired. Create a new code on your computer")
+
+    settings = get_settings()
+    accuracy = location["accuracy_meters"]
+    maximum_accuracy = min(settings.attendance_max_location_accuracy_meters, 100)
+    if not math.isfinite(accuracy) or accuracy < 0 or accuracy > maximum_accuracy:
+        raise HTTPException(
+            422,
+            f"Location accuracy must be within ±{maximum_accuracy} m. Enable precise location and retry",
+        )
+
+    distance = _distance_meters(
+        location["latitude"],
+        location["longitude"],
+        settings.attendance_office_latitude,
+        settings.attendance_office_longitude,
+    )
+    radius = settings.attendance_geofence_radius_meters
+    if radius <= 0 or distance + accuracy > radius:
+        raise HTTPException(
+            403,
+            f"Location is outside the {radius} m office attendance area (reported distance about {round(distance)} m, accuracy ±{round(accuracy)} m)",
+        )
+
+    challenge.consumed_at = now
+    if challenge.action == "entry":
+        record_entry(
+            db,
+            challenge.user_id,
+            latitude=location["latitude"],
+            longitude=location["longitude"],
+            accuracy_meters=accuracy,
+        )
+    else:
+        record_exit(
+            db,
+            challenge.user_id,
+            latitude=location["latitude"],
+            longitude=location["longitude"],
+            accuracy_meters=accuracy,
+        )
+    return {"status": "ok", "action": challenge.action}
+
+
+def _attendance_location(latitude: float | None, longitude: float | None, accuracy_meters: float | None) -> dict | None:
+    if latitude is None or longitude is None:
+        return None
+    return {
+        "latitude": latitude,
+        "longitude": longitude,
+        "accuracy_meters": accuracy_meters,
+    }
 
 
 def _local_day_bounds(target_date: date, tz_name: str | None = None) -> tuple[datetime, datetime]:
@@ -100,6 +325,8 @@ def get_today_attendance(db: Session, user_id: UUID, tz_name: str | None = None)
             "is_completed": False,
             "timezone": tz_str,
             "daily_requirement_hours": float(NORMAL_HOURS_REQUIREMENT),
+            "entry_location": None,
+            "exit_location": None,
         }
 
     is_clocked_in = entry.entry_time is not None and entry.exit_time is None
@@ -118,10 +345,23 @@ def get_today_attendance(db: Session, user_id: UUID, tz_name: str | None = None)
         "is_completed": is_completed,
         "timezone": entry.timezone,
         "daily_requirement_hours": float(NORMAL_HOURS_REQUIREMENT),
+        "entry_location": _attendance_location(
+            entry.entry_latitude, entry.entry_longitude, entry.entry_accuracy_meters,
+        ),
+        "exit_location": _attendance_location(
+            entry.exit_latitude, entry.exit_longitude, entry.exit_accuracy_meters,
+        ),
     }
 
 
-def record_entry(db: Session, user_id: UUID, tz_name: str | None = None) -> dict:
+def record_entry(
+    db: Session,
+    user_id: UUID,
+    tz_name: str | None = None,
+    latitude: float | None = None,
+    longitude: float | None = None,
+    accuracy_meters: float | None = None,
+) -> dict:
     """Record daily clock-in timestamp. Enforces 1 entry per day."""
     tz_str = tz_name or get_settings().app_timezone or "Asia/Kolkata"
     today = get_current_date(tz_str)
@@ -144,6 +384,9 @@ def record_entry(db: Session, user_id: UUID, tz_name: str | None = None) -> dict
         exit_time=None,
         working_hours=None,
         timezone=tz_str,
+        entry_latitude=latitude,
+        entry_longitude=longitude,
+        entry_accuracy_meters=accuracy_meters,
     )
     db.add(entry)
     db.commit()
@@ -153,7 +396,14 @@ def record_entry(db: Session, user_id: UUID, tz_name: str | None = None) -> dict
     return get_today_attendance(db, user_id, tz_str)
 
 
-def record_exit(db: Session, user_id: UUID, tz_name: str | None = None) -> dict:
+def record_exit(
+    db: Session,
+    user_id: UUID,
+    tz_name: str | None = None,
+    latitude: float | None = None,
+    longitude: float | None = None,
+    accuracy_meters: float | None = None,
+) -> dict:
     """Record daily clock-out timestamp. Prevents exit before entry and calculates working hours."""
     tz_str = tz_name or get_settings().app_timezone or "Asia/Kolkata"
     today = get_current_date(tz_str)
@@ -186,6 +436,9 @@ def record_exit(db: Session, user_id: UUID, tz_name: str | None = None) -> dict:
 
     entry.exit_time = now_utc
     entry.working_hours = hours
+    entry.exit_latitude = latitude
+    entry.exit_longitude = longitude
+    entry.exit_accuracy_meters = accuracy_meters
     db.commit()
     db.refresh(entry)
 
@@ -264,6 +517,12 @@ def get_employee_attendance_history(
             "is_short_hours": hours < NORMAL_HOURS_REQUIREMENT and entry.exit_time is not None,
             "consecutive_short_days": summary.consecutive_short_days_count if summary else 0,
             "timezone": entry.timezone,
+            "entry_location": _attendance_location(
+                entry.entry_latitude, entry.entry_longitude, entry.entry_accuracy_meters,
+            ),
+            "exit_location": _attendance_location(
+                entry.exit_latitude, entry.exit_longitude, entry.exit_accuracy_meters,
+            ),
         })
 
     avg_hours = float(round(total_hours / max(days_present, 1), 2)) if days_present > 0 else 0.0

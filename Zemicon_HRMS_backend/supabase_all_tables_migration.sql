@@ -272,7 +272,7 @@ DECLARE
     tbl text;
     tbls text[] := ARRAY[
         'profiles', 'roles', 'user_roles', 'invitations', 'audit_logs',
-        'leave_policies', 'leave_requests', 'attendance_entries', 'attendance_daily_summaries',
+        'leave_policies', 'leave_requests', 'attendance_daily_summaries',
         'tasks', 'task_links', 'task_updates',
         'meetings', 'meeting_attendees', 'meeting_agenda_items', 'action_points',
         'notifications', 'job_runs'
@@ -293,3 +293,28 @@ GRANT ALL ON ALL ROUTINES IN SCHEMA public TO anon, authenticated, service_role;
 ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT ALL ON TABLES TO anon, authenticated, service_role;
 ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT ALL ON SEQUENCES TO anon, authenticated, service_role;
 ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT ALL ON ROUTINES TO anon, authenticated, service_role;
+
+-- Attendance includes precise employee locations and is backend-only. Keep
+-- this cleanup after the global grants above so rerunning this bootstrap does
+-- not leave the table accessible through the Supabase Data API.
+ALTER TABLE public.attendance_entries ENABLE ROW LEVEL SECURITY;
+
+DO $$
+DECLARE
+    policy_name text;
+BEGIN
+    FOR policy_name IN
+        SELECT policyname
+        FROM pg_policies
+        WHERE schemaname = 'public'
+          AND tablename = 'attendance_entries'
+    LOOP
+        EXECUTE format(
+            'DROP POLICY IF EXISTS %I ON public.attendance_entries',
+            policy_name
+        );
+    END LOOP;
+END $$;
+
+REVOKE ALL PRIVILEGES ON TABLE public.attendance_entries FROM PUBLIC;
+REVOKE ALL PRIVILEGES ON TABLE public.attendance_entries FROM anon, authenticated;

@@ -624,7 +624,7 @@ def update_user_roles(user_id: UUID, data: RolePatch, request: Request,
     if 'Admin' not in actor.roles:
         raise HTTPException(403, 'Admin role required')
     _enforce_rate_limit(db, actor.id, 'roles_updated', 10, timedelta(minutes=1))
-    profile = db.get(Profile, user_id)
+    profile = db.scalar(select(Profile).where(Profile.id == user_id).with_for_update())
     if not profile:
         raise HTTPException(404, 'User not found')
     if not data.roles:
@@ -655,7 +655,7 @@ def deactivate_user(user_id: UUID, request: Request, actor: Principal = Depends(
     if user_id == actor.id:
         raise HTTPException(422, 'Admins cannot deactivate their own account')
     _enforce_rate_limit(db, actor.id, 'account_deactivated', 10, timedelta(minutes=1))
-    profile = db.get(Profile, user_id)
+    profile = db.scalar(select(Profile).where(Profile.id == user_id).with_for_update())
     if not profile:
         raise HTTPException(404, 'User not found')
     if 'admin' in _profile_roles(db, user_id) and _active_admin_count(db) <= 1:
@@ -676,7 +676,7 @@ def reactivate_user(user_id: UUID, request: Request, actor: Principal = Depends(
     if 'Admin' not in actor.roles:
         raise HTTPException(403, 'Admin role required')
     _enforce_rate_limit(db, actor.id, 'account_reactivated', 10, timedelta(minutes=1))
-    profile = db.get(Profile, user_id)
+    profile = db.scalar(select(Profile).where(Profile.id == user_id).with_for_update())
     if not profile:
         raise HTTPException(404, 'User not found')
     account = db.get(UserAccount, user_id)

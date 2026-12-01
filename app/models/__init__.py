@@ -3,7 +3,7 @@ from decimal import Decimal
 from typing import Any
 from uuid import UUID, uuid4
 
-from sqlalchemy import Boolean, CheckConstraint, Date, DateTime, ForeignKey, Integer, JSON, Numeric, String, Text, UniqueConstraint, func
+from sqlalchemy import Boolean, CheckConstraint, Date, DateTime, Float, ForeignKey, Index, Integer, JSON, Numeric, String, Text, UniqueConstraint, func
 from sqlalchemy.types import TypeDecorator
 from sqlalchemy.orm import Mapped, mapped_column
 
@@ -393,7 +393,29 @@ class AttendanceEntry(Base):
     exit_time: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     working_hours: Mapped[Decimal | None] = mapped_column(Numeric(4, 2), nullable=True)
     timezone: Mapped[str] = mapped_column(Text, default='Asia/Kolkata', server_default='Asia/Kolkata')
+    entry_latitude: Mapped[float | None] = mapped_column(Float, nullable=True)
+    entry_longitude: Mapped[float | None] = mapped_column(Float, nullable=True)
+    entry_accuracy_meters: Mapped[float | None] = mapped_column(Float, nullable=True)
+    exit_latitude: Mapped[float | None] = mapped_column(Float, nullable=True)
+    exit_longitude: Mapped[float | None] = mapped_column(Float, nullable=True)
+    exit_accuracy_meters: Mapped[float | None] = mapped_column(Float, nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+
+
+class AttendanceChallenge(Base):
+    __tablename__ = 'attendance_qr_challenges'
+    __table_args__ = (
+        Index('ix_attendance_qr_challenges_expires_at', 'expires_at'),
+        Index('ix_attendance_qr_challenges_user_created_at', 'user_id', 'created_at'),
+    )
+
+    id: Mapped[UUID] = mapped_column(primary_key=True, default=uuid4)
+    user_id: Mapped[UUID] = mapped_column(ForeignKey('profiles.id', ondelete='CASCADE'), index=True)
+    action: Mapped[str] = mapped_column(String(10), nullable=False)
+    token_hash: Mapped[str] = mapped_column(String(64), unique=True, nullable=False)
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    consumed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), nullable=False)
 
 
 class AttendanceDailySummary(Base):

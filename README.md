@@ -60,6 +60,20 @@ Leave request endpoints include `GET /policies`, `PATCH /policies/{leave_type}`,
 
 MoM attachments use the private `SUPABASE_MOM_BUCKET` (default `mom-attachments`). The backend provisions the bucket as private on first upload, enforces a 10 MiB default limit and file type allowlist, and returns five-minute signed downloads only after checking MoM visibility. `SUPABASE_SECRET_KEY` must have Storage permissions. Configure `SUPABASE_MOM_BUCKET` or `MOM_ATTACHMENT_MAX_BYTES` only when changing the defaults.
 
+## Attendance QR location pilot
+
+Clock-in and clock-out are initiated from the signed-in workspace on a computer. The displayed QR opens a minimal phone page (not the dashboard), asks for a one-time precise location reading, and submits a short-lived token. Tokens expire after two minutes and are stored only as SHA-256 hashes. The API accepts readings with at most 100 m reported accuracy and requires the full reported accuracy circle to fit within the configured office radius. This validates only the coordinates reported by the browser; browser location can be inaccurate or spoofed and does not prove that the employee is physically at the office. Stronger anti-spoofing requires a trusted managed device or staffed kiosk.
+
+The current office center is `17.3266944, 76.8284722` (17°19′36.1″N, 76°49′42.5″E), with a 200 m pilot radius. These values are configurable with `ATTENDANCE_OFFICE_LATITUDE`, `ATTENDANCE_OFFICE_LONGITUDE`, `ATTENDANCE_GEOFENCE_RADIUS_METERS`, and `ATTENDANCE_MAX_LOCATION_ACCURACY_METERS`. After configuring `.env`, apply the additive attendance migrations yourself before testing:
+
+```bash
+uv run alembic upgrade head
+```
+
+For phone testing during local development, expose the frontend through HTTPS (for example, your existing ngrok tunnel) and open the workspace on the computer through that same public URL. The QR uses that origin. The phone must open the small capture page in its browser so the browser can request GPS; a QR image alone cannot read device location. Browser GPS is an attendance signal and can be inaccurate or spoofed; do not treat this geofence as proof of physical presence.
+
+Both QR completion endpoints cap request bodies at 8 KiB. The application does not apply IP-based throttling to the public completion routes; configure request-rate limits at the deployment ingress/reverse proxy for `POST /api/attendance/scan` and `POST /api/v1/attendance/challenges/complete`. The per-user challenge-creation limit applies only to authenticated QR issuance, not public completion.
+
 ## Existing Admin account
 
 After the migration, existing profiles receive local account rows with a null password. Use **Forgot password** from the frontend to set the first password through Resend. If email delivery is unavailable, an operator can set it interactively without placing the password in shell history:
