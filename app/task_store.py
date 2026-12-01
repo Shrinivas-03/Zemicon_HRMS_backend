@@ -105,6 +105,11 @@ class TaskStore:
                             comment=u.get("comment"),
                             old_status=TaskStatus(u["old_status"]) if u.get("old_status") else None,
                             new_status=TaskStatus(u["new_status"]) if u.get("new_status") else None,
+                            **(
+                                {"created_at": u["created_at"]}
+                                if u.get("created_at")
+                                else {}
+                            ),
                         )
                         for u in (item.get("task_updates") or [])
                     ]
@@ -124,8 +129,16 @@ class TaskStore:
                         blocker_reason=item.get("blocker_reason"),
                         completion_note=item.get("completion_note"),
                         completion_result=item.get("completion_result"),
+                        completed_at=item.get("completed_at"),
                         links=links,
                         updates=updates,
+                        **(
+                            {
+                                k: item[k]
+                                for k in ("created_at", "updated_at")
+                                if item.get(k)
+                            }
+                        ),
                     )
                     tasks.append(t)
         except Exception as exc:

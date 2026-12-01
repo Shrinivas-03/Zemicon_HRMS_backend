@@ -169,3 +169,47 @@ def send_task_overdue_lead_alert(*, recipient: str, lead_name: str, assignee_nam
     )
     _send_email(recipient, f'Overdue Task Alert: "{task_title}" ({safe_assignee})', text, html)
 
+
+def send_leave_application_lead_email(
+    *,
+    recipient: str,
+    lead_name: str,
+    employee_name: str,
+    employee_email: str,
+    leave_type_label: str,
+    start_date: str,
+    end_date: str,
+    reason: str,
+) -> None:
+    name = lead_name or 'Lead'
+    safe_lead = escape(name)
+    safe_employee = escape(employee_name)
+    safe_email = escape(employee_email)
+    safe_type = escape(leave_type_label)
+    safe_start = escape(start_date)
+    safe_end = escape(end_date)
+    safe_reason = escape(reason)
+
+    text = (
+        f'Hello {name},\n\n'
+        f'{employee_name} ({employee_email}) has submitted a leave request.\n'
+        f'Leave Type: {leave_type_label}\n'
+        f'Dates: {start_date} to {end_date}\n'
+        f'Reason: {reason}\n\n'
+        f'Please sign in to Zemicon Workspace to review and approve or reject this request.\n'
+    )
+    html = (
+        '<div style="font-family:Arial,sans-serif;max-width:560px;margin:auto;color:#211b35;padding:20px;border:1px solid #eee;border-radius:12px">'
+        '<h2 style="color:#4f46e5;margin-top:0">New Leave Request Submitted</h2>'
+        f'<p>Hello <b>{safe_lead}</b>,</p>'
+        f'<p><b>{safe_employee}</b> ({safe_email}) has applied for leave:</p>'
+        '<div style="background:#f8fafc;padding:14px;border-left:4px solid #4f46e5;margin:16px 0;border-radius:4px">'
+        f'<p style="margin:0;font-size:14px;color:#1e293b"><b>Type:</b> {safe_type}</p>'
+        f'<p style="margin:6px 0 0;font-size:13px;color:#475569"><b>Dates:</b> {safe_start} to {safe_end}</p>'
+        f'<p style="margin:6px 0 0;font-size:13px;color:#475569"><b>Reason:</b> {safe_reason}</p>'
+        '</div>'
+        '<p>Please sign in to Zemicon Workspace to review this leave request.</p>'
+        '</div>'
+    )
+    _send_email(recipient, f'Leave Request: {employee_name} ({leave_type_label})', text, html)
+

@@ -17,7 +17,7 @@ EMPLOYEE_DATA = [
     },
     {
         "name": "Narasareddy",
-        "email": "narasareddy8296@gmail.com",
+        "email": "mahendarreddy3004@gmail.com",
         "employee_code": "EMP-100",
         "department": "Engineering",
         "role": "Lead",
