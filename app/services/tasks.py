@@ -315,19 +315,11 @@ def create_task_from_action_point(
         links=[(link.title, str(link.url)) for link in data.links],
     )
     point.created_task_id = task.id
-    now = datetime.now(timezone.utc)
-    db.add_all([
-        AuditLog(
-            actor_id=creator.id, action='mom_action_point_task_created', record_type='task',
-            record_id=str(task.id), details={'action_point_id': str(point.id), 'meeting_id': str(meeting.id)},
-            ip_address=request.client.host if request.client else None,
-        ),
-        AuditLog(
-            actor_id=creator.id, action='mom_action_point_task_linked', record_type='action_point',
-            record_id=str(point.id), details={'task_id': str(task.id)},
-            ip_address=request.client.host if request.client else None,
-        ),
-    ])
+    db.add(AuditLog(
+        actor_id=creator.id, action='mom_action_point_task_created', record_type='task',
+        record_id=str(task.id), details={'action_point_id': str(point.id), 'meeting_id': str(meeting.id)},
+        ip_address=request.client.host if request.client else None,
+    ))
     try:
         db.commit()
     except Exception:
@@ -349,7 +341,6 @@ def update_workspace_task(
     task_id: UUID,
     data: TaskUpdateRequest,
     principal: Principal,
-    request: Request,
 ) -> Task:
     """Allow a current assignee to edit task details, including reassignment."""
     actor = _active_creator(db, principal)
@@ -443,16 +434,6 @@ def update_workspace_task(
                 user_name=actor.name,
                 update_type='COMMENT',
                 comment=f'Task updated by {actor.name}: {changes_summary}.',
-            )
-        )
-        db.add(
-            AuditLog(
-                actor_id=actor.id,
-                action='task_updated',
-                record_type='task',
-                record_id=str(task.id),
-                details={'changed': changed_details},
-                ip_address=request.client.host if request.client else None,
             )
         )
         current_ids = new_ids if 'assigned_to_ids' in fields or ('assigned_to_id' in fields and data.assigned_to_id is not None) else current_assignee_ids

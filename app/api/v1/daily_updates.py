@@ -9,7 +9,7 @@ from sqlalchemy.orm import Session
 from app.api.dependencies import Principal, get_principal
 from app.core.config import get_settings
 from app.db.session import get_db
-from app.models import AuditLog, DailyUpdate, Profile
+from app.models import DailyUpdate, Profile
 
 router = APIRouter(prefix='/daily-updates', tags=['daily updates'])
 
@@ -62,7 +62,6 @@ def save_today(data: DailyUpdateInput, user: Principal = Depends(get_principal),
     # Locking the author row serializes simultaneous create requests for the same day.
     db.scalar(select(Profile.id).where(Profile.id == user.id).with_for_update())
     row = db.scalar(select(DailyUpdate).where(DailyUpdate.author_id == user.id, DailyUpdate.work_date == today))
-    action = 'daily_update_updated' if row else 'daily_update_created'
     if row is None:
         row = DailyUpdate(author_id=user.id, work_date=today, completed=data.completed, planned=data.planned, blockers=data.blockers)
         db.add(row)
@@ -70,7 +69,6 @@ def save_today(data: DailyUpdateInput, user: Principal = Depends(get_principal),
     else:
         row.completed, row.planned, row.blockers = data.completed, data.planned, data.blockers
         row.updated_at = datetime.now(timezone.utc)
-    db.add(AuditLog(actor_id=user.id, action=action, record_type='daily_update', record_id=str(row.id), details={'work_date': today.isoformat()}))
     db.commit()
     db.refresh(row)
     return _serialize(row, user.name)

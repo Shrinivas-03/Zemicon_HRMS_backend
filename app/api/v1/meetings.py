@@ -6,7 +6,7 @@ from datetime import date, datetime, timezone
 from pathlib import PurePosixPath
 from uuid import UUID, uuid4
 
-from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, Request, UploadFile
+from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, UploadFile
 from fastapi.responses import JSONResponse
 from sqlalchemy import and_, exists, func, or_, select
 from sqlalchemy.exc import IntegrityError
@@ -17,7 +17,6 @@ from app.core.config import get_settings
 from app.db.session import get_db
 from app.models import (
     ActionPoint,
-    AuditLog,
     Meeting,
     MeetingAgendaItem,
     MeetingAttachment,
@@ -92,18 +91,6 @@ def _get_visible_meeting(db: Session, meeting_id: UUID, user: Principal, *, lock
     if meeting is None:
         raise HTTPException(404, 'Meeting not found')
     return meeting
-
-
-def _audit(db: Session, actor_id: UUID, event: str, record_type: str, record_id: UUID,
-           request: Request, details: dict | None = None) -> None:
-    db.add(AuditLog(
-        actor_id=actor_id,
-        action=event,
-        record_type=record_type,
-        record_id=str(record_id),
-        details=details or {},
-        ip_address=request.client.host if request.client else None,
-    ))
 
 
 def _profiles_with_roles(db: Session, ids: set[UUID]) -> tuple[dict[UUID, Profile], dict[UUID, set[str]]]:
@@ -447,7 +434,7 @@ def list_meetings(
 
 
 @router.post('', status_code=201)
-def create_meeting(data: MeetingUpsert, request: Request,
+def create_meeting(data: MeetingUpsert,
                    user: Principal = Depends(get_principal), db: Session = Depends(get_db)):
     _validate_people(db, data.organizer_id, data.participants)
     agenda_ids = {item.id for item in data.agenda_items if item.id}
@@ -475,9 +462,6 @@ def create_meeting(data: MeetingUpsert, request: Request,
     try:
         db.flush()
         _insert_children(db, row, data, user.id)
-        _audit(db, user.id, 'mom_created', 'meeting', row.id, request, {'status': row.status, 'is_hidden': row.is_hidden})
-        if row.status == 'Published':
-            _audit(db, user.id, 'mom_published', 'meeting', row.id, request)
         db.commit()
     except HTTPException:
         db.rollback()
@@ -498,7 +482,7 @@ def get_meeting(meeting_id: UUID, user: Principal = Depends(get_principal), db: 
 
 
 @router.put('/{meeting_id}')
-def update_meeting(meeting_id: UUID, data: MeetingUpsert, request: Request,
+def update_meeting(meeting_id: UUID, data: MeetingUpsert,
                    user: Principal = Depends(get_principal), db: Session = Depends(get_db)):
     meeting = _get_visible_meeting(db, meeting_id, user, lock=True)
     if not _can_edit(meeting, user):
@@ -509,8 +493,6 @@ def update_meeting(meeting_id: UUID, data: MeetingUpsert, request: Request,
         raise HTTPException(409, 'A published meeting cannot be changed back to Draft')
     _validate_people(db, data.organizer_id, data.participants)
 
-    was_hidden = bool(meeting.is_hidden)
-    was_published = meeting.status == 'Published'
     now = datetime.now(timezone.utc)
     meeting.title = data.title
     meeting.department = data.department
@@ -530,12 +512,6 @@ def update_meeting(meeting_id: UUID, data: MeetingUpsert, request: Request,
 
     try:
         _sync_children(db, meeting, data, user.id)
-        _audit(db, user.id, 'mom_updated', 'meeting', meeting.id, request, {'status': meeting.status})
-        if was_hidden != meeting.is_hidden:
-            _audit(db, user.id, 'mom_visibility_changed', 'meeting', meeting.id, request,
-                   {'is_hidden': meeting.is_hidden})
-        if not was_published and meeting.status == 'Published':
-            _audit(db, user.id, 'mom_published', 'meeting', meeting.id, request)
         db.commit()
     except HTTPException:
         db.rollback()
@@ -550,7 +526,7 @@ def update_meeting(meeting_id: UUID, data: MeetingUpsert, request: Request,
 
 
 @router.post('/{meeting_id}/publish')
-def publish_meeting(meeting_id: UUID, request: Request,
+def publish_meeting(meeting_id: UUID,
                     user: Principal = Depends(get_principal), db: Session = Depends(get_db)):
     meeting = _get_visible_meeting(db, meeting_id, user, lock=True)
     if not _can_edit(meeting, user):
@@ -565,14 +541,13 @@ def publish_meeting(meeting_id: UUID, request: Request,
     meeting.published_at = now
     meeting.updated_by = user.id
     meeting.updated_at = now
-    _audit(db, user.id, 'mom_published', 'meeting', meeting.id, request)
     db.commit()
     db.refresh(meeting)
     return _meeting_detail(db, meeting)
 
 
 @router.post('/{meeting_id}/archive')
-def archive_meeting(meeting_id: UUID, request: Request,
+def archive_meeting(meeting_id: UUID,
                     user: Principal = Depends(get_principal), db: Session = Depends(get_db)):
     meeting = _get_visible_meeting(db, meeting_id, user, lock=True)
     if not _can_edit(meeting, user):
@@ -585,7 +560,6 @@ def archive_meeting(meeting_id: UUID, request: Request,
     meeting.archived_by = user.id
     meeting.updated_by = user.id
     meeting.updated_at = now
-    _audit(db, user.id, 'mom_archived', 'meeting', meeting.id, request)
     db.commit()
     return {'status': 'Archived'}
 
@@ -593,7 +567,6 @@ def archive_meeting(meeting_id: UUID, request: Request,
 @router.post('/{meeting_id}/attachments', status_code=201)
 def upload_meeting_attachment(
     meeting_id: UUID,
-    request: Request,
     file: UploadFile = File(...),
     action_point_id: UUID | None = Form(default=None),
     user: Principal = Depends(get_principal),
@@ -643,8 +616,6 @@ def upload_meeting_attachment(
         size_bytes=len(content),
     )
     db.add(row)
-    _audit(db, user.id, 'mom_attachment_uploaded', 'meeting_attachment', row.id, request,
-           {'meeting_id': str(meeting.id), 'size_bytes': len(content), 'mime_type': mime_type})
     try:
         db.commit()
     except Exception:
@@ -680,7 +651,7 @@ def download_meeting_attachment(meeting_id: UUID, attachment_id: UUID,
 
 
 @router.delete('/{meeting_id}/attachments/{attachment_id}', status_code=204)
-def delete_meeting_attachment(meeting_id: UUID, attachment_id: UUID, request: Request,
+def delete_meeting_attachment(meeting_id: UUID, attachment_id: UUID,
                               user: Principal = Depends(get_principal), db: Session = Depends(get_db)):
     meeting = _get_visible_meeting(db, meeting_id, user, lock=True)
     if not _can_edit(meeting, user):
@@ -696,10 +667,7 @@ def delete_meeting_attachment(meeting_id: UUID, attachment_id: UUID, request: Re
     except Exception:
         logger.exception('Private meeting attachment removal failed')
         raise HTTPException(503, 'The attachment could not be removed from private storage') from None
-    attachment_id_for_audit = attachment.id
     db.delete(attachment)
-    _audit(db, user.id, 'mom_attachment_deleted', 'meeting_attachment', attachment_id_for_audit,
-           request, {'meeting_id': str(meeting.id)})
     try:
         db.commit()
     except Exception:

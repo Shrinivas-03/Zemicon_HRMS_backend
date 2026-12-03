@@ -214,11 +214,10 @@ def get_task_details(
 def update_task_details(
     task_id: UUID,
     req: TaskUpdateRequest,
-    request: Request,
     principal: Principal = Depends(get_principal),
     db: Session = Depends(get_db),
 ):
-    return update_workspace_task(db, task_id, req, principal, request)
+    return update_workspace_task(db, task_id, req, principal)
 
 
 @app.patch("/api/v1/tasks/{task_id}/status", response_model=Task)

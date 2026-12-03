@@ -10,7 +10,7 @@ from sqlalchemy.orm import Session
 from app.api.dependencies import Principal, get_principal
 from app.core.config import get_settings
 from app.db.session import get_db
-from app.models import AuditLog, LeavePolicy, LeaveRequest, NotificationRecord, Profile, Role, UserRole
+from app.models import LeavePolicy, LeaveRequest, NotificationRecord, Profile, Role, UserRole
 from app.schemas.leave import Decision, LeaveType, PolicyUpdate, RequestCreate, RequestOut, Status
 from app.services.email import send_leave_application_lead_email
 
@@ -154,9 +154,7 @@ def change_policy(leave_type: LeaveType, data: PolicyUpdate, user: Principal = D
     policy = db.scalar(select(LeavePolicy).where(LeavePolicy.leave_type == leave_type).with_for_update())
     if policy is None:
         raise HTTPException(404, 'Policy not found')
-    previous = policy.minimum_notice_minutes
     policy.minimum_notice_minutes = data.minimum_notice_minutes
-    db.add(AuditLog(actor_id=user.id, action='policy_updated', record_type='leave_policy', record_id=str(policy.id), details={'previous_notice_minutes': previous, 'new_notice_minutes': data.minimum_notice_minutes}))
     db.commit()
     return {'leave_type': policy.leave_type, 'minimum_notice_minutes': policy.minimum_notice_minutes}
 
@@ -237,7 +235,6 @@ def decide(request_id: UUID, data: Decision, user: Principal = Depends(get_princ
     row.approved_by = user.id
     row.decision_reason = reason
     row.decided_at = datetime.now(timezone.utc)
-    db.add(AuditLog(actor_id=user.id, action='leave_decided', record_type='leave_request', record_id=str(row.id), details={'decision': data.decision, 'reason': reason}))
     db.add_all(_leave_decision_notifications(row, db))
     db.commit()
     db.refresh(row)
