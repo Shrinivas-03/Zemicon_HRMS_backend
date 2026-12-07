@@ -25,6 +25,8 @@ New notification rows create an outbox entry in the same transaction. Private Su
 
 Celery Beat schedules a drain every ten seconds. The worker expands outbox entries into one unique job per channel destination. PostgreSQL row locks prevent concurrent workers from processing the same job. Transient delivery failures retry with exponential delay up to six attempts. Resend uses a stable idempotency key. Push uses a stable provider topic and browser notification tag. An ambiguous failure after a provider accepts a push can still cause a redelivery. Devices returning HTTP 404 or 410 are removed. Push subscriptions are limited to ten per user, validated against known push provider hosts, and owned by the authenticated registration account. The worker follows no redirects. Device alerts use generic text by default. Migration 018 adds the **Show full notification details** preference, which includes the title and message in future push alerts on the account’s registered devices. Phone notification settings control whether those details are visible on the lock screen. Very long messages are shortened to fit provider limits.
 
+The same Celery Beat instance schedules daily attendance finalization at **00:00 Asia/Kolkata**. It finalizes the prior IST calendar date, then calculates daily summaries and short-hours alerts using the existing attendance service. The task retries transient failures and takes a PostgreSQL advisory transaction lock to avoid simultaneous duplicate runs. Keep one Beat instance active, with at least one worker consuming the `notifications` queue. The API no longer runs a separate attendance finalization timer.
+
 ## EC2 rollout
 
 1. Configure a staging Supabase project first. Check that `realtime.messages` and `realtime.send(jsonb,text,text,boolean)` exist. Run migrations through the Supabase PostgreSQL migration owner (`postgres` on hosted projects) with the documented ability to create policies on `realtime.messages`. Verify the `workspace_notification_receive` and `workspace_notification_topic_guard` policies and the `signal_workspace_notification` trigger. Stock PostgreSQL without the Supabase Realtime schema runs with API refresh.
@@ -49,7 +51,7 @@ Celery Beat schedules a drain every ten seconds. The worker expands outbox entri
 
    Store the private file outside the Git checkout after generation. The web process reads the public key and the worker reads the private file.
 
-5. Build the new frontend with `npm ci --include=dev && npm run build`. During the rollout, stop the old FastAPI process before applying the migration. This avoids queuing email for events the old code still sends directly. Apply the migration, start the updated API and Next.js, then start the worker and one Beat instance. Adjust the paths and user in the included unit files as needed. The API process runs the existing business schedulers.
+5. Build the new frontend with `npm ci --include=dev && npm run build`. During the rollout, stop the old FastAPI process before applying the migration. This avoids queuing email for events the old code still sends directly. Apply the migration, start the updated API and Next.js, then start the worker and one Beat instance. Adjust the paths and user in the included unit files as needed. The API runs task and daily-update reminders; Celery Beat and its worker run attendance finalization at midnight IST.
 
    ```bash
    uv run --locked alembic upgrade head

@@ -52,7 +52,7 @@ When an employee records less than 9 hours on two consecutive working days, the 
 Approved full-day leave, public holidays and non-working days must not be counted as short working days. The organization should define the policy for half-day leave, missed entry or exit, attendance corrections and break time before implementation.
 4.3 Daily processing
 Job	Frequency	Outcome
-Attendance finalization	Once each working day after the defined close time	Calculate daily hours, update analytics and evaluate the consecutive short-hours rule.
+Attendance finalization	Daily at 12:00 AM IST	Finalize the previous IST calendar date, calculate daily hours, update analytics and evaluate the consecutive short-hours rule.
 Deadline reminder scan	Scheduled interval, for example hourly	Find tasks approaching their due time and create eligible reminders.
 Notification delivery	Triggered by an event or scheduled job	Create dashboard notification and send email only for events configured to use email.
 
@@ -114,17 +114,17 @@ Files	Supabase Storage	Authorized uploads and protected access to MoM attachment
 Hosting	Vercel, Render and Supabase	Managed hosting for frontend, API and data services.
 
 
- 9 Background jobs and Celery approach
-Celery can be used for background jobs such as daily attendance finalization, deadline reminders and email delivery. Celery requires a broker to deliver jobs between the scheduler and worker. Redis is not required, but a production Celery deployment still needs another broker, commonly RabbitMQ.
+9 Background jobs and Celery approach
+Celery Beat schedules notification delivery every ten seconds and attendance finalization at 12:00 AM Asia/Kolkata. The attendance task finalizes the previous IST calendar date. Celery requires a broker to deliver jobs between the scheduler and worker. Redis is not required; production uses RabbitMQ.
 9.1 Initial implementation
 Component	Initial approach without Redis
-Scheduled execution	Use a scheduled job to call a protected FastAPI endpoint for daily attendance processing and deadline reminder scans.
+Scheduled execution	Celery Beat finalizes attendance daily at 00:00 Asia/Kolkata; task and daily-update reminders remain in API scheduler loops.
 Data and idempotency	Record each job run and its result in PostgreSQL. Use unique event keys so retries cannot create duplicate notifications or emails.
 Email delivery	FastAPI invokes Resend after creating the notification record. Store delivery outcome and failure details for retry or review.
 Operational scale	This is suitable for the present workforce of about 25 employees and the limited number of daily and hourly jobs.
 
-9.2 Future Celery option
-When the system needs many asynchronous jobs, retries, queues or long-running work, deploy Celery Worker and Celery Beat alongside the API. Use a proper broker such as RabbitMQ. Celery Beat schedules periodic jobs; Celery Worker processes queued jobs. PostgreSQL remains the source of truth for attendance, notifications and job audit records. Do not use PostgreSQL itself as the primary Celery broker for this employee system.
+9.2 Celery deployment
+Run one Celery Beat instance and at least one Celery Worker consuming the `notifications` queue. Keep PostgreSQL as the source of truth for attendance and notification records. Do not use PostgreSQL itself as the Celery broker.
 
  10 Core data entities
 Entity	Purpose

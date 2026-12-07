@@ -7,6 +7,7 @@ import json
 import logging
 
 from celery import Celery
+from celery.schedules import crontab
 from py_vapid import Vapid
 from pywebpush import WebPushException, webpush
 import requests
@@ -24,11 +25,17 @@ celery_app = Celery("zemicon_notifications", broker=settings.notification_broker
 celery_app.conf.update(
     task_default_queue="notifications", task_ignore_result=True, task_acks_late=True,
     task_reject_on_worker_lost=True, worker_prefetch_multiplier=1,
-    accept_content=["json"], task_serializer="json",
-    beat_schedule={"drain-notifications": {
-        "task": "workspace.notifications.drain", "schedule": 10.0,
-        "options": {"expires": 30},
-    }},
+    accept_content=["json"], task_serializer="json", timezone="Asia/Kolkata",
+    beat_schedule={
+        "drain-notifications": {
+            "task": "workspace.notifications.drain", "schedule": 10.0,
+            "options": {"expires": 30},
+        },
+        "finalize-daily-attendance-ist": {
+            "task": "workspace.attendance.finalize_daily",
+            "schedule": crontab(hour=0, minute=0),
+        },
+    },
 )
 
 
@@ -199,3 +206,34 @@ def drain_notifications():
     for _ in range(5):
         if not _deliver_one(vapid_signer):
             break
+
+
+@celery_app.task(
+    name="workspace.attendance.finalize_daily",
+    autoretry_for=(Exception,),
+    retry_backoff=True,
+    retry_kwargs={"max_retries": 5},
+)
+def finalize_previous_day_attendance():
+    """Finalize the previous IST calendar day at midnight Asia/Kolkata."""
+    from zoneinfo import ZoneInfo
+
+    from app.services.attendance import finalize_daily_attendance
+
+    attendance_timezone = ZoneInfo("Asia/Kolkata")
+    target_date = datetime.now(attendance_timezone).date() - timedelta(days=1)
+    with SessionLocal() as db:
+        # Serialize duplicate deliveries across workers. The transaction lock
+        # remains held until the summary and notification changes are committed.
+        if db.bind is not None and db.bind.dialect.name == "postgresql":
+            locked = db.execute(
+                text("SELECT pg_try_advisory_xact_lock(:lock_id)"),
+                {"lock_id": 84720119},
+            ).scalar_one()
+            if not locked:
+                logger.info("Attendance finalization is already running; skipping duplicate task")
+                return {"skipped": True, "reason": "already_running", "date": target_date.isoformat()}
+
+        stats = finalize_daily_attendance(db, target_date, tz_name="Asia/Kolkata")
+    logger.info("Daily IST attendance finalization completed: %s", stats)
+    return stats

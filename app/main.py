@@ -32,7 +32,6 @@ from app.services.tasks import (
     update_workspace_task_status,
 )
 from app.services.scheduler import (
-    attendance_finalization_scheduler_loop,
     daily_update_reminder_scheduler_loop,
     process_task_reminders,
     task_reminder_scheduler_loop,
@@ -42,16 +41,14 @@ from app.models import AuditLog, Profile, Role, UserRole
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    # Start background scheduled workers (Section 4.3 & 9.1)
+    # Task and daily-update reminders run here; attendance finalization runs in Celery Beat.
     reminder_task = asyncio.create_task(task_reminder_scheduler_loop())
     daily_update_reminder_task = asyncio.create_task(daily_update_reminder_scheduler_loop())
-    attendance_task = asyncio.create_task(attendance_finalization_scheduler_loop())
     yield
     reminder_task.cancel()
     daily_update_reminder_task.cancel()
-    attendance_task.cancel()
     try:
-        await asyncio.gather(reminder_task, daily_update_reminder_task, attendance_task, return_exceptions=True)
+        await asyncio.gather(reminder_task, daily_update_reminder_task, return_exceptions=True)
     except asyncio.CancelledError:
         pass
 
