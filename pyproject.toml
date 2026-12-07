@@ -5,6 +5,8 @@ description = "FastAPI backend for Zemicon Workspace"
 readme = "README.md"
 requires-python = ">=3.11"
 dependencies = [
+    "celery>=5.5,<6",
+    "pywebpush>=2,<3",
     "alembic>=1.20.1",
     "fastapi[standard]>=0.165.0",
     "python-multipart>=0.0.12",

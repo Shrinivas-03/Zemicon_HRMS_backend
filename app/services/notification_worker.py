@@ -1,0 +1,161 @@
+"""Drain the PostgreSQL outbox through the dedicated RabbitMQ Celery queue."""
+
+from datetime import datetime, timedelta, timezone
+from html import escape
+import json
+import logging
+
+from celery import Celery
+from pywebpush import WebPushException, webpush
+import requests
+from sqlalchemy import text
+
+from app.core.config import get_settings
+from app.db.session import SessionLocal
+from app.services.email import _send_email
+from app.services.notification_policy import channels_for, push_category
+from app.services.notification_push import push_endpoint
+
+logger = logging.getLogger(__name__)
+settings = get_settings()
+celery_app = Celery("zemicon_notifications", broker=settings.notification_broker_url or None)
+celery_app.conf.update(
+    task_default_queue="notifications", task_ignore_result=True, task_acks_late=True,
+    task_reject_on_worker_lost=True, worker_prefetch_multiplier=1,
+    accept_content=["json"], task_serializer="json",
+    beat_schedule={"drain-notifications": {
+        "task": "workspace.notifications.drain", "schedule": 10.0,
+        "options": {"expires": 30},
+    }},
+)
+
+
+class PushSession(requests.Session):
+    def request(self, method, url, **kwargs):
+        kwargs["allow_redirects"] = False
+        response = super().request(method, push_endpoint(url), **kwargs)
+        if response.is_redirect:
+            raise WebPushException("Push provider redirected", response=response)
+        return response
+
+
+def _expand():
+    with SessionLocal() as db:
+        rows = db.execute(text("""
+            SELECT o.notification_id, n.event_type, n.user_id
+            FROM notification_outbox o JOIN notifications n ON n.id = o.notification_id
+            WHERE NOT o.expanded ORDER BY n.created_at LIMIT 100 FOR UPDATE OF o SKIP LOCKED
+        """)).mappings().all()
+        for row in rows:
+            channels = channels_for(row.event_type, settings.notification_channel_overrides)
+            destinations = ["email"] if "email" in channels else []
+            if "push" in channels and settings.notification_vapid_private_key:
+                destinations.extend(str(device) for device in db.scalars(text(
+                    "SELECT id FROM push_subscriptions WHERE user_id = :user_id"
+                ), {"user_id": row.user_id}))
+            for destination in destinations:
+                db.execute(text("""
+                    INSERT INTO notification_deliveries (notification_id, destination)
+                    VALUES (:id, :destination) ON CONFLICT DO NOTHING
+                """), {"id": row.notification_id, "destination": destination})
+            db.execute(text("UPDATE notification_outbox SET expanded = true WHERE notification_id = :id"),
+                       {"id": row.notification_id})
+        db.commit()
+
+
+def _route(value):
+    if value and value.startswith("/") and not value.startswith("//") and "\\" not in value and not any(ord(c) < 32 for c in value):
+        return value
+    return "/notifications"
+
+
+def _send(db, row):
+    if not row.profile_active or not row.account_active:
+        return "skipped"
+    route = _route(row.link_url)
+    if row.destination == "email":
+        if row.email.casefold() != row.account_email.casefold():
+            return "skipped"
+        link = settings.frontend_origin.rstrip("/") + route
+        _send_email(row.account_email, row.title, f"{row.message}\n\n{link}",
+                    f'<p>{escape(row.message)}</p><p><a href="{escape(link, quote=True)}">Open Zemicon Workspace</a></p>',
+                    idempotency_key=f"notification/{row.id}")
+        return "sent"
+
+    prefs = db.execute(text("SELECT categories, sound FROM notification_preferences WHERE user_id = :id"),
+                       {"id": row.user_id}).mappings().first()
+    if prefs and prefs.categories.get(push_category(row.event_type)) is False:
+        return "skipped"
+    device = db.execute(text("""
+        SELECT endpoint, p256dh, auth FROM push_subscriptions
+        WHERE id = CAST(:device AS uuid) AND user_id = :user_id
+    """), {"device": row.destination, "user_id": row.user_id}).mappings().first()
+    if not device:
+        return "skipped"
+    try:
+        with PushSession() as session:
+            webpush(
+                subscription_info={"endpoint": device.endpoint,
+                                   "keys": {"p256dh": device.p256dh, "auth": device.auth}},
+                data=json.dumps({"id": str(row.id), "route": route,
+                                 "silent": bool(prefs and not prefs.sound),
+                                 "timestamp": int(row.created_at.timestamp() * 1000)}),
+                vapid_private_key=settings.notification_vapid_private_key,
+                vapid_claims={"sub": settings.notification_vapid_subject},
+                ttl=3600, timeout=10, requests_session=session,
+                headers={"Topic": row.id.hex},
+            )
+    except WebPushException as exc:
+        status = exc.response.status_code if exc.response is not None else None
+        if status in (404, 410):
+            db.execute(text("DELETE FROM push_subscriptions WHERE id = CAST(:id AS uuid)"),
+                       {"id": row.destination})
+            return "skipped"
+        if status is not None and status < 500 and status not in (408, 429):
+            return "failed"
+        raise
+    return "sent"
+
+
+def _deliver_one():
+    with SessionLocal() as db:
+        row = db.execute(text("""
+            SELECT n.id, n.event_type, n.title, n.message, n.link_url, n.created_at, n.user_id,
+                   d.destination, d.attempts, p.email, p.is_active profile_active,
+                   u.email account_email, u.is_active account_active
+            FROM notification_deliveries d JOIN notifications n ON n.id = d.notification_id
+            JOIN profiles p ON p.id = n.user_id LEFT JOIN users u ON u.id = p.id
+            WHERE d.state = 'pending' AND d.next_attempt <= now()
+            ORDER BY d.next_attempt LIMIT 1 FOR UPDATE OF d SKIP LOCKED
+        """)).mappings().first()
+        if row is None:
+            return False
+        attempts = row.attempts + 1
+        try:
+            state = _send(db, row)
+        except Exception:
+            state = "failed" if attempts >= 6 else "pending"
+            # Provider error text can contain private URLs or subscription keys.
+            logger.warning("Notification delivery failed: id=%s attempt=%s state=%s", row.id, attempts, state)
+        db.execute(text("""
+            UPDATE notification_deliveries SET state = :state, attempts = :attempts,
+            next_attempt = :next_attempt WHERE notification_id = :id AND destination = :destination
+        """), {"state": state, "attempts": attempts, "id": row.id, "destination": row.destination,
+               "next_attempt": datetime.now(timezone.utc) + timedelta(seconds=30 * 2 ** (attempts - 1))})
+        if row.destination == "email" and state in ("sent", "failed"):
+            db.execute(text("UPDATE notifications SET email_sent = :sent, email_error = :error WHERE id = :id"),
+                       {"id": row.id, "sent": state == "sent", "error": None if state == "sent" else "Delivery failed"})
+        db.commit()
+        return True
+
+
+@celery_app.task(name="workspace.notifications.drain", time_limit=150)
+def drain_notifications():
+    if not settings.notification_broker_url:
+        raise RuntimeError("NOTIFICATION_BROKER_URL must be configured for the worker")
+    # Validate the configuration before taking any pending rows.
+    channels_for("__configuration_check__", settings.notification_channel_overrides)
+    _expand()
+    for _ in range(5):
+        if not _deliver_one():
+            break

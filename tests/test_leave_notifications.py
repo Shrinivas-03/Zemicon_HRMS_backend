@@ -1,9 +1,8 @@
 from datetime import datetime, timedelta, timezone
 from uuid import uuid4
-from unittest.mock import patch
 
 from fastapi.testclient import TestClient
-from sqlalchemy import create_engine
+from sqlalchemy import create_engine, select
 from sqlalchemy.orm import Session
 from sqlalchemy.pool import StaticPool
 
@@ -11,10 +10,10 @@ from app.api.dependencies import Principal, get_principal
 from app.db.base import Base
 from app.db.session import get_db
 from app.main import app
-from app.models import LeavePolicy, Profile, Role, UserRole
+from app.models import LeavePolicy, NotificationRecord, Profile, Role, UserRole
 
 
-def test_leave_application_emails_only_leads_and_skips_wfh():
+def test_leave_application_notifies_only_leads_and_preserves_wfh_behavior():
     engine = create_engine("sqlite://", connect_args={"check_same_thread": False}, poolclass=StaticPool)
     Base.metadata.create_all(engine)
 
@@ -65,33 +64,32 @@ def test_leave_application_emails_only_leads_and_skips_wfh():
         start = datetime.now(timezone.utc) + timedelta(days=2)
         end = start + timedelta(hours=4)
 
-        # 1. Leave request (casual) -> emails sent ONLY to active Leads
-        with patch("app.api.v1.leave.send_leave_application_lead_email") as mock_send:
-            res = client.post(
-                "/api/v1/leave/requests",
-                json={
-                    "leave_type": "casual",
-                    "start_at": start.isoformat(),
-                    "end_at": end.isoformat(),
-                    "reason": "Family event",
-                },
-            )
-        assert res.status_code == 201
-        recipients = {call.kwargs["recipient"] for call in mock_send.call_args_list}
-        assert recipients == {"lead1@zemicon.in", "lead2@zemicon.in"}
-
-        # 2. WFH request -> NOT a leave, so NO email sent
-        with patch("app.api.v1.leave.send_leave_application_lead_email") as mock_send_wfh:
-            wfh_res = client.post(
-                "/api/v1/leave/requests",
-                json={
-                    "leave_type": "wfh",
-                    "start_at": start.isoformat(),
-                    "end_at": end.isoformat(),
-                    "reason": "Working from home",
-                },
-            )
-        assert wfh_res.status_code == 201
-        assert mock_send_wfh.call_count == 0
+        requests = []
+        for request_type in ("casual", "wfh"):
+            result = client.post("/api/v1/leave/requests", json={
+                "leave_type": request_type, "start_at": start.isoformat(),
+                "end_at": end.isoformat(), "reason": "Private reason",
+            })
+            assert result.status_code == 201
+            requests.append(result.json()["id"])
+        with Session(engine) as db:
+            rows = db.scalars(select(NotificationRecord)).all()
+            assert len(rows) == 2
+            assert {row.user_id for row in rows} == {lead1_id, lead2_id}
+            assert all(row.event_type == "leave_request_created" for row in rows)
+            assert all("Private reason" not in row.message for row in rows)
+        app.dependency_overrides[get_principal] = lambda: Principal(
+            lead1_id, {"Lead"}, set(), set(), "Lead One", "lead1@zemicon.in"
+        )
+        for request_id, decision in zip(requests, ("approved", "rejected"), strict=True):
+            result = client.patch(f"/api/v1/leave/requests/{request_id}/decision",
+                                  json={"decision": decision, "reason": "Internal decision reasoning"})
+            assert result.status_code == 200
+        with Session(engine) as db:
+            personal = db.scalars(select(NotificationRecord).where(NotificationRecord.user_id == emp_id)).all()
+            assert {item.event_type for item in personal} == {"leave_request_approved", "leave_request_rejected"}
+            assert all("Internal decision reasoning" not in item.message for item in personal)
+            coworker = db.scalar(select(NotificationRecord).where(NotificationRecord.user_id == coworker_id))
+            assert coworker.event_type == "leave_approved"
     finally:
         app.dependency_overrides.clear()

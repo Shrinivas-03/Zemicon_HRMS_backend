@@ -12,10 +12,7 @@ from sqlalchemy.orm import Session
 from app.core.config import get_settings
 from app.db.session import SessionLocal
 from app.models import Profile, Role, TaskAssigneeRecord, TaskRecord, UserRole
-from app.services.email import (
-    send_task_daily_reminder_email,
-    send_task_overdue_lead_alert,
-)
+from app.services.notification_policy import notify_once
 
 logger = logging.getLogger(__name__)
 
@@ -64,11 +61,10 @@ def process_task_reminders(db: Session) -> dict[str, int]:
         if not assignees:
             primary = db.get(Profile, task.assigned_to_id)
             assignees = [primary] if primary else []
-        assignees = [assignee for assignee in assignees if assignee.is_active and assignee.email]
+        assignees = [assignee for assignee in assignees if assignee.is_active]
         if not assignees:
             continue
 
-        due_date_str = task.due_date.isoformat() if task.due_date else 'No due date set'
         is_overdue = bool(task.due_date and task.due_date < today)
 
         # 1. Send daily reminder to the assigned employee
@@ -84,18 +80,10 @@ def process_task_reminders(db: Session) -> dict[str, int]:
             days_left_str = "Open / Ongoing"
 
         for assignee in assignees:
-            try:
-                send_task_daily_reminder_email(
-                    recipient=assignee.email,
-                    full_name=assignee.name,
-                    task_title=task.title,
-                    due_date=due_date_str,
-                    days_left_str=days_left_str,
-                )
-                reminders_sent += 1
-                logger.info("Sent daily reminder for task %s to %s", task.id, assignee.email)
-            except Exception:
-                logger.exception("Failed to send daily reminder for task %s to %s", task.id, assignee.email)
+            reminders_sent += notify_once(
+                db, key=f"{task.id}:{today}", user_id=assignee.id, event_type="task_deadline_reminder",
+                title="Task reminder", message=f"{task.title}: {days_left_str}.", link_url="/tasks",
+            )
 
         # 2. If overdue, notify the lead / creator
         if is_overdue:
@@ -108,21 +96,14 @@ def process_task_reminders(db: Session) -> dict[str, int]:
                         leads.append(assigner)
 
                 for lead in leads:
-                    if not lead.email or lead.id == assignee.id or lead.id in notified:
+                    if lead.id == assignee.id or lead.id in notified:
                         continue
                     notified.add(lead.id)
-                    try:
-                        send_task_overdue_lead_alert(
-                            recipient=lead.email,
-                            lead_name=lead.name,
-                            assignee_name=assignee.name,
-                            task_title=task.title,
-                            due_date=due_date_str,
-                        )
-                        overdue_alerts_sent += 1
-                        logger.info("Sent overdue alert for task %s to lead %s", task.id, lead.email)
-                    except Exception:
-                        logger.exception("Failed to send overdue alert for task %s to lead %s", task.id, lead.email)
+                    overdue_alerts_sent += notify_once(
+                        db, key=f"{task.id}:{today}", user_id=lead.id, event_type="task_overdue",
+                        title="Overdue task", message=f"{task.title} was due on {task.due_date}.",
+                        link_url="/tasks",
+                    )
 
     return {"reminders_sent": reminders_sent, "overdue_alerts_sent": overdue_alerts_sent}
 
@@ -158,6 +139,7 @@ async def task_reminder_scheduler_loop() -> None:
             db = SessionLocal()
             try:
                 stats = process_task_reminders(db)
+                db.commit()
                 logger.info("Daily 9 AM reminders completed successfully: %s", stats)
             finally:
                 db.close()

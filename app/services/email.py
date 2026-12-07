@@ -10,7 +10,7 @@ from app.core.config import get_settings
 RESEND_EMAILS_ENDPOINT = 'https://api.resend.com/emails'
 
 
-def _send_email(recipient: str, subject: str, text_body: str, html_body: str) -> None:
+def _send_email(recipient: str, subject: str, text_body: str, html_body: str, *, idempotency_key: str | None = None) -> None:
     settings = get_settings()
     if not settings.resend_api_key:
         raise RuntimeError('RESEND_API_KEY is not configured')
@@ -24,6 +24,7 @@ def _send_email(recipient: str, subject: str, text_body: str, html_body: str) ->
             headers={
                 'Authorization': f'Bearer {settings.resend_api_key}',
                 'Content-Type': 'application/json',
+                **({'Idempotency-Key': idempotency_key} if idempotency_key else {}),
             },
             json={
                 'from': sender,

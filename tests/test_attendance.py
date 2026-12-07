@@ -14,8 +14,6 @@ from app.models import (
     NotificationRecord,
     Profile,
     Role,
-    Team,
-    TeamMembership,
     UserRole,
 )
 from app.services.attendance import (
@@ -80,18 +78,13 @@ def test_attendance_entry_and_exit_flow(db_session: Session):
 def test_consecutive_short_hours_alert_for_lead(db_session: Session):
     lead_id = uuid4()
     emp_id = uuid4()
-    team_id = uuid4()
 
     lead = Profile(id=lead_id, name="Team Lead", email="lead@zemicon.in", is_active=True)
     emp = Profile(id=emp_id, name="Developer", email="dev@zemicon.in", is_active=True)
-    team = Team(id=team_id, name="Engineering")
-    db_session.add_all([lead, emp, team])
+    role = Role(id=uuid4(), name="Lead")
+    db_session.add_all([lead, emp, role])
     db_session.flush()
-
-    db_session.add_all([
-        TeamMembership(user_id=lead_id, team_id=team_id, is_lead=True),
-        TeamMembership(user_id=emp_id, team_id=team_id, is_lead=False),
-    ])
+    db_session.add(UserRole(id=uuid4(), user_id=lead_id, role_id=role.id))
     db_session.commit()
 
     day1 = date(2026, 11, 23)  # Monday
@@ -147,6 +140,8 @@ def test_consecutive_short_hours_alert_for_lead(db_session: Session):
     res2 = finalize_daily_attendance(db_session, target_date=day2)
     assert res2["short_hours_detected"] == 1
     assert res2["alerts_generated"] == 1  # 2nd consecutive day generates notification for lead!
+
+    assert finalize_daily_attendance(db_session, target_date=day2)["alerts_generated"] == 0
 
     s2 = db_session.scalar(select(AttendanceDailySummary).where(AttendanceDailySummary.user_id == emp_id, AttendanceDailySummary.date == day2))
     assert s2.consecutive_short_days_count == 2

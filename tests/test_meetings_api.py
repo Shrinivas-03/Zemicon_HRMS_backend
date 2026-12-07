@@ -20,6 +20,7 @@ from app.models import (
     Role,
     TaskRecord,
     UserRole,
+    UserAccount,
 )
 
 
@@ -34,6 +35,8 @@ def workspace(monkeypatch):
             db.add(Role(id=role_id, name=name))
         for key, user_id in ids.items():
             db.add(Profile(id=user_id, name=key.title(), email=f'{key}@example.com', role='employee', is_active=True))
+        db.flush()
+        db.add_all([UserAccount(id=uid, email=f'{key}@example.com') for key, uid in ids.items()])
         for key in ('creator', 'attendee', 'outsider', 'assignee'):
             db.add(UserRole(user_id=ids[key], role_id=role_ids['Employee']))
         db.add(UserRole(user_id=ids['lead'], role_id=role_ids['Lead']))
@@ -48,7 +51,6 @@ def workspace(monkeypatch):
 
     app.dependency_overrides[get_db] = get_test_db
     app.dependency_overrides[get_principal] = lambda: current['principal']
-    monkeypatch.setattr('app.services.tasks.send_task_assignment_email', lambda **kwargs: None)
     with TestClient(app) as client:
         yield client, current, ids, engine
     app.dependency_overrides.clear()
@@ -210,11 +212,6 @@ def test_hidden_attachment_upload_requires_meeting_access_and_editor(workspace, 
 
 def test_employee_cannot_create_action_point_task_and_lead_and_admin_can(workspace, monkeypatch):
     client, current, ids, engine = workspace
-    emails = []
-    monkeypatch.setattr(
-        'app.services.tasks.send_task_assignment_email',
-        lambda **kwargs: emails.append(kwargs),
-    )
     created = client.post('/api/v1/meetings', json=meeting_payload(ids, hidden=True, status='Published'))
     assert created.status_code == 201, created.text
     meeting_id = created.json()['id']
@@ -253,10 +250,12 @@ def test_employee_cannot_create_action_point_task_and_lead_and_admin_can(workspa
     current['principal'] = Principal(ids['admin'], {'Admin'}, set(), set(), 'Admin', 'admin@example.com')
     admin_task = client.post(f'/api/v1/tasks/from-action-point/{admin_action_id}', json=task_payload)
     assert admin_task.status_code == 200, admin_task.text
-    assert len(emails) == 2
-    assert all(item['recipient'] == 'assignee@example.com' for item in emails)
     with Session(engine) as db:
-        assert db.scalar(select(func.count()).select_from(NotificationRecord)) == 2
+        assignments = db.scalars(select(NotificationRecord).where(NotificationRecord.event_type == 'task_assigned')).all()
+        assert len(assignments) == 2
+        assert all(item.user_id == ids['assignee'] and not item.email_sent for item in assignments)
+        assert db.scalar(select(func.count()).select_from(NotificationRecord)
+                         .where(NotificationRecord.event_type == 'mom_published')) == 2
 
 
 def test_action_points_do_not_create_notifications(workspace):
@@ -269,11 +268,7 @@ def test_action_points_do_not_create_notifications(workspace):
 
 def test_existing_task_api_uses_shared_assignment_notification_service(workspace, monkeypatch):
     client, current, ids, engine = workspace
-    emails = []
-    monkeypatch.setattr(
-        'app.services.tasks.send_task_assignment_email',
-        lambda **kwargs: emails.append(kwargs),
-    )
+    current["principal"] = Principal(ids["lead"], {"Lead"}, set(), set(), "Lead", "lead@example.com")
     task_payload = {
         'title': 'Prepare a deployment checklist',
         'description': 'Document the rollout steps for the next release.',
@@ -292,9 +287,27 @@ def test_existing_task_api_uses_shared_assignment_notification_service(workspace
         notification = db.scalar(select(NotificationRecord).where(NotificationRecord.user_id == ids['assignee']))
         assert notification is not None
         assert notification.event_type == 'task_assigned'
-    assert emails == [{
-        'recipient': 'assignee@example.com',
-        'full_name': 'Assignee',
-        'task_title': 'Prepare a deployment checklist',
-        'due_date': (date.today() + timedelta(days=3)).isoformat(),
-    }]
+        assert not notification.email_sent
+        assert 'Prepare a deployment checklist' in notification.message
+
+
+def test_task_comment_status_and_completion_notify_assigner_once(workspace):
+    client, current, ids, engine = workspace
+    current["principal"] = Principal(ids["lead"], {"Lead"}, set(), set(), "Lead", "lead@example.com")
+    created = client.post("/api/v1/tasks", json={
+        "title": "Review rollout", "description": "Check readiness", "priority": "Medium",
+        "assigned_to_id": str(ids["assignee"]),
+    })
+    assert created.status_code == 200, created.text
+    path = "/api/v1/tasks/" + created.json()["id"]
+    current["principal"] = Principal(ids["assignee"], {"Employee"}, set(), set(), "Assignee", "assignee@example.com")
+    assert client.post(path + "/comments", json={"comment": "Private comment"}).status_code == 200
+    blocked = {"status": "Blocked", "blocker_reason": "Waiting for review"}
+    for _ in range(2):
+        assert client.patch(path + "/status", json=blocked).status_code == 200
+    done = {"status": "Done", "completion_note": "Reviewed", "completion_result": "Ready"}
+    assert client.patch(path + "/status", json=done).status_code == 200
+    with Session(engine) as db:
+        rows = db.scalars(select(NotificationRecord).where(NotificationRecord.user_id == ids["lead"])).all()
+        assert sorted(row.event_type for row in rows) == ["task_commented", "task_completed", "task_status_changed"]
+        assert all("Private comment" not in row.message for row in rows)

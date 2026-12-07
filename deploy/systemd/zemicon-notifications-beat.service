@@ -1,0 +1,16 @@
+[Unit]
+Description=Zemicon notification outbox scheduler
+After=network-online.target rabbitmq-server.service
+Wants=network-online.target
+
+[Service]
+User=ubuntu
+WorkingDirectory=/home/ubuntu/Zemicon_HRMS_backend
+StateDirectory=zemicon-notifications
+ExecStart=/home/ubuntu/Zemicon_HRMS_backend/.venv/bin/celery -A app.services.notification_worker:celery_app beat --schedule=/var/lib/zemicon-notifications/celerybeat --loglevel=INFO
+Restart=on-failure
+RestartSec=5
+NoNewPrivileges=true
+
+[Install]
+WantedBy=multi-user.target

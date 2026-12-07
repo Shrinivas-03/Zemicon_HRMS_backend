@@ -87,3 +87,7 @@ The command only updates an existing active local account; it does not create ro
 ## Database history
 
 `001_leave`, `002_auth_access_management`, and `003_unique_employee_codes` preserve their existing schema/data changes. `004_local_user_auth` adds local user accounts and reset-token storage while preserving existing profile and invitation records. `005_leave_policy_setup` ensures the leave policy table and default policy rows exist without replacing configured rules. `006_minutes_of_meeting` adds publication/archive metadata, indexes, reference links, and attachment metadata. `007_mom_status_constraints` allows the workflow's invited-attendee and archived-meeting statuses. Migrations are not run automatically at API startup.
+
+## Notification delivery
+
+See [notification delivery and EC2 rollout](docs/notification-delivery.md) for the event policy, worker configuration and staging checks.

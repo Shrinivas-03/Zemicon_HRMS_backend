@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import logging
 from datetime import date, datetime, timedelta, timezone
 from urllib.parse import urlparse
 from uuid import UUID
@@ -24,9 +23,7 @@ from app.models import (
 )
 from app.schemas.meetings import ActionPointTaskCreate
 from app.schemas.tasks import Task, TaskCreateRequest, TaskLink, TaskPriority, TaskStatus, TaskUpdate, TaskUpdateRequest
-from app.services.email import send_task_assignment_email
 
-logger = logging.getLogger(__name__)
 
 
 def _enforce_task_creation_limit(db: Session, principal: Principal) -> None:
@@ -105,7 +102,7 @@ def _create_task_rows(
     due_date: date | None,
     is_hidden: bool,
     links: list[tuple[str, str]],
-) -> tuple[TaskRecord, TaskUpdateRecord, list[TaskLinkRecord], list[NotificationRecord]]:
+) -> tuple[TaskRecord, TaskUpdateRecord, list[TaskLinkRecord]]:
     primary_assignee = assignees[0]
     task = TaskRecord(
         title=title,
@@ -140,13 +137,13 @@ def _create_task_rows(
             user_id=assignee.id,
             event_type='task_assigned',
             title='New task assigned',
-            message=f'{creator.name} assigned you a task: {task.title}.',
+            message=f'{creator.name} assigned you a task: {task.title}. Due date: {task.due_date or "not specified"}.',
             link_url='/tasks',
         )
         for assignee in assignees
     ]
     db.add_all([update, *notifications])
-    return task, update, link_rows, notifications
+    return task, update, link_rows
 
 
 def _build_task_response(db: Session, task: TaskRecord, updates: list[TaskUpdateRecord], links: list[TaskLinkRecord]) -> Task:
@@ -206,31 +203,6 @@ def _task_response(db: Session, task: TaskRecord, update: TaskUpdateRecord, link
     return _build_task_response(db, task, [update], links)
 
 
-def _commit_and_notify(db: Session, notifications: list[NotificationRecord], assignees: list[Profile],
-                       task: TaskRecord, due_date: date | None) -> None:
-    assignees_by_id = {assignee.id: assignee for assignee in assignees}
-    for notification in notifications:
-        assignee = assignees_by_id.get(notification.user_id)
-        if assignee is None:
-            continue
-        try:
-            send_task_assignment_email(
-                recipient=assignee.email,
-                full_name=assignee.name,
-                task_title=task.title,
-                due_date=due_date.isoformat() if due_date else 'not specified',
-            )
-            notification.email_sent = True
-        except Exception:
-            logger.exception('Task assignment email delivery failed')
-            notification.email_error = 'Task assignment email delivery failed'
-    try:
-        db.commit()
-    except Exception:
-        db.rollback()
-        logger.exception('Could not record task assignment email delivery status')
-
-
 def create_workspace_task(db: Session, data: TaskCreateRequest, principal: Principal,
                           request: Request) -> Task:
     if not ({'Lead', 'Admin'} & principal.roles):
@@ -245,7 +217,7 @@ def create_workspace_task(db: Session, data: TaskCreateRequest, principal: Princ
     if start_date and due_date and due_date < start_date:
         raise HTTPException(422, 'Task due date cannot be before its start date')
 
-    task, update, links, notifications = _create_task_rows(
+    task, update, links = _create_task_rows(
         db,
         creator=creator,
         assignees=assignees,
@@ -269,12 +241,9 @@ def create_workspace_task(db: Session, data: TaskCreateRequest, principal: Princ
         raise
     db.refresh(task)
     db.refresh(update)
-    for notification in notifications:
-        db.refresh(notification)
     for link in links:
         db.refresh(link)
     response = _task_response(db, task, update, links)
-    _commit_and_notify(db, notifications, assignees, task, due_date)
     return response
 
 
@@ -302,7 +271,7 @@ def create_task_from_action_point(
     creator = _active_creator(db, principal)
     assignees = _resolve_assignees(db, data.assigned_to_ids, data.assigned_to_id)
     start_date = data.start_date or datetime.now(timezone.utc).date()
-    task, update, links, notifications = _create_task_rows(
+    task, update, links = _create_task_rows(
         db,
         creator=creator,
         assignees=assignees,
@@ -327,12 +296,9 @@ def create_task_from_action_point(
         raise
     db.refresh(task)
     db.refresh(update)
-    for notification in notifications:
-        db.refresh(notification)
     for link in links:
         db.refresh(link)
     response = _task_response(db, task, update, links)
-    _commit_and_notify(db, notifications, assignees, task, data.due_date)
     return response
 
 
@@ -468,12 +434,6 @@ def update_workspace_task(
         ).all()
     )
     response = _build_task_response(db, task, updates, links)
-    if notifications:
-        for notification in notifications:
-            db.refresh(notification)
-    if notifications and newly_assigned:
-        assignment_notifications = [n for n in notifications if n.event_type == 'task_assigned']
-        _commit_and_notify(db, assignment_notifications, newly_assigned, task, task.due_date)
     return response
 
 
@@ -548,6 +508,16 @@ def _can_change_task(db: Session, task: TaskRecord, principal: Principal) -> boo
     return principal.id in _assignee_ids(db, task)
 
 
+def _notify_task_activity(db: Session, task: TaskRecord, actor: Principal, event: str,
+                          title: str, detail: str) -> None:
+    recipients = set(_assignee_ids(db, task)) | {task.assigned_by_id}
+    db.add_all([
+        NotificationRecord(user_id=user_id, event_type=event, title=title,
+                           message=f'{actor.name} {detail}: {task.title}', link_url='/tasks')
+        for user_id in recipients - {actor.id}
+    ])
+
+
 def update_workspace_task_status(db: Session, task_id: UUID, data, principal: Principal) -> Task:
     task = db.scalar(select(TaskRecord).where(TaskRecord.id == task_id).with_for_update())
     if task is None or not _task_visible(db, task, principal):
@@ -578,6 +548,13 @@ def update_workspace_task_status(db: Session, task_id: UUID, data, principal: Pr
             f': {data.completion_note}' if data.completion_note else ''
         ),
     ))
+    if old_status != task.status:
+        completed = task.status == TaskStatus.DONE.value
+        _notify_task_activity(
+            db, task, principal, 'task_completed' if completed else 'task_status_changed',
+            'Task completed' if completed else 'Task status updated',
+            'completed a task' if completed else f'changed a task status to {task.status}',
+        )
     db.commit()
     return _task_detail_response(db, task)
 
@@ -597,6 +574,8 @@ def add_workspace_task_comment(db: Session, task_id: UUID, comment: str, princip
     )
     task.updated_at = datetime.now(timezone.utc)
     db.add(update)
+    _notify_task_activity(db, task, principal, 'task_commented',
+                          'New task comment', 'commented on a task')
     db.commit()
     db.refresh(update)
     return TaskUpdate(

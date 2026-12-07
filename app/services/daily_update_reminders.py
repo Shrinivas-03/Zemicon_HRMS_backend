@@ -17,20 +17,14 @@ from app.models import (
     UserAccount,
     UserRole,
 )
-from app.services.email import send_daily_update_reminder_email
+from app.services.notification_policy import notify_once
 
 logger = logging.getLogger(__name__)
 _EMAIL_LIKE = re.compile(r'^[^\s@]+@[^\s@]+\.[^\s@]+$')
 
 
 def process_daily_update_reminders(db: Session, work_date: date) -> dict[str, int]:
-    """Attempt one reminder per active Employee or Lead lacking a daily update.
-
-    The unique ledger row is committed before contacting Resend. This gives
-    multiple API workers an at-most-once claim per employee and work date. A
-    provider failure is retained as a failed attempt and is not retried that
-    day, since a retry after an ambiguous network failure could send twice.
-    """
+    """Queue one reminder per active Employee or Lead lacking a daily update."""
     recipients = db.execute(
         select(Profile, UserAccount.email)
         .join(UserAccount, UserAccount.id == Profile.id)
@@ -75,13 +69,10 @@ def process_daily_update_reminders(db: Session, work_date: date) -> dict[str, in
             stats['skipped'] += 1
             continue
 
-        # Commit the claim first so parallel workers cannot send a duplicate.
-        db.commit()
-
         try:
             # The daily-update route locks Profile before saving. Hold both
             # account rows while rechecking so a concurrent submission or
-            # deactivation cannot slip between this check and the send attempt.
+            # deactivation cannot slip between this check and notification creation.
             locked_profile = db.scalar(
                 select(Profile).where(Profile.id == profile.id).with_for_update()
             )
@@ -120,10 +111,10 @@ def process_daily_update_reminders(db: Session, work_date: date) -> dict[str, in
                 stats['skipped'] += 1
                 continue
 
-            send_daily_update_reminder_email(
-                recipient=locked_account.email.strip(),
-                full_name=locked_profile.name,
-                work_date=work_date.isoformat(),
+            notify_once(
+                db, key=work_date.isoformat(), user_id=profile.id, event_type='daily_update_reminder',
+                title='Daily update reminder', message=f'Submit your daily update for {work_date}.',
+                link_url='/daily-updates',
             )
             delivery.status = 'sent'
             delivery.finished_at = datetime.now(timezone.utc)

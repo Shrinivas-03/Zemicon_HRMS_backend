@@ -1,13 +1,20 @@
+import json
 from datetime import datetime, timedelta, timezone
-from uuid import UUID
+from uuid import UUID, uuid4
+
+import jwt
+from pydantic import BaseModel, ConfigDict, Field, StrictBool, field_validator
 
 from fastapi import APIRouter, Depends, HTTPException, Query
-from sqlalchemy import delete, func, select, update
+from sqlalchemy import delete, func, select, text, update
 from sqlalchemy.orm import Session
 
 from app.api.dependencies import Principal, get_principal
+from app.core.config import get_settings
 from app.db.session import get_db
 from app.models import NotificationRecord
+from app.services.notification_policy import PUSH_CATEGORIES
+from app.services.notification_push import PushSubscriptionInput
 
 router = APIRouter(prefix='/notifications', tags=['notifications'])
 
@@ -100,3 +107,99 @@ def mark_all_notifications_read(
     )
     db.commit()
     return {'status': 'ok'}
+
+
+@router.get('/delivery-config')
+def delivery_config(user: Principal = Depends(get_principal)):
+    """Issue a scoped credential; never expose the workspace session or signing keys."""
+    settings = get_settings()
+    realtime = None
+    if all((settings.notification_realtime_url, settings.notification_realtime_public_key,
+            settings.notification_realtime_signing_secret)):
+        now = datetime.now(timezone.utc)
+        realtime = {
+            'url': settings.notification_realtime_url,
+            'key': settings.notification_realtime_public_key,
+            'topic': f'workspace-notifications:{user.id}',
+            'token': jwt.encode({
+                'sub': str(user.id), 'role': 'workspace_notification_listener', 'aud': 'authenticated',
+                'iat': now, 'exp': now + timedelta(minutes=5),
+                'workspace_realtime': 'notifications',
+            }, settings.notification_realtime_signing_secret, algorithm='HS256'),
+        }
+    return {'realtime': realtime, 'push_public_key': settings.notification_vapid_public_key}
+
+
+@router.get('/devices')
+def list_devices(user: Principal = Depends(get_principal), db: Session = Depends(get_db)):
+    return [dict(row) for row in db.execute(text("""
+        SELECT id, created_at FROM push_subscriptions WHERE user_id = :user_id
+        ORDER BY created_at DESC
+    """), {'user_id': user.id}).mappings()]
+
+
+@router.post('/devices')
+def register_device(data: PushSubscriptionInput, user: Principal = Depends(get_principal),
+                    db: Session = Depends(get_db)):
+    if not get_settings().notification_vapid_public_key:
+        raise HTTPException(503, 'Push notifications are not configured')
+    # Serialize registration per user so the device cap holds across concurrent requests.
+    db.execute(text("SELECT id FROM profiles WHERE id = :id FOR UPDATE"), {'id': user.id})
+    existing = db.execute(text("SELECT id, user_id FROM push_subscriptions WHERE endpoint = :endpoint"),
+                          {'endpoint': data.endpoint}).mappings().first()
+    if existing and existing['user_id'] != user.id:
+        raise HTTPException(409, 'Reset this browser subscription before registering it')
+    if not existing:
+        count = db.scalar(text("SELECT count(*) FROM push_subscriptions WHERE user_id = :id"), {'id': user.id})
+        if count >= 10:
+            raise HTTPException(409, 'Remove an existing device before adding another')
+    device_id = db.scalar(text("""
+        INSERT INTO push_subscriptions (id, user_id, endpoint, p256dh, auth)
+        VALUES (:id, :user_id, :endpoint, :p256dh, :auth)
+        ON CONFLICT (endpoint) DO UPDATE SET p256dh = excluded.p256dh, auth = excluded.auth
+        WHERE push_subscriptions.user_id = excluded.user_id
+        RETURNING id
+    """), {'id': uuid4(), 'user_id': user.id, 'endpoint': data.endpoint, **data.keys.model_dump()})
+    if device_id is None:
+        raise HTTPException(409, 'Reset this browser subscription before registering it')
+    db.commit()
+    return {'id': device_id}
+
+
+@router.delete('/devices/{device_id}', status_code=204)
+def remove_device(device_id: UUID, user: Principal = Depends(get_principal),
+                  db: Session = Depends(get_db)):
+    db.execute(text("DELETE FROM push_subscriptions WHERE id = :id AND user_id = :user_id"),
+               {'id': device_id, 'user_id': user.id})
+    db.commit()
+
+class PreferencesInput(BaseModel):
+    model_config = ConfigDict(extra='forbid')
+    sound: StrictBool = True
+    categories: dict[str, StrictBool] = Field(default_factory=dict, max_length=len(PUSH_CATEGORIES))
+
+    @field_validator('categories')
+    @classmethod
+    def validate_categories(cls, values):
+        if set(values) - set(PUSH_CATEGORIES):
+            raise ValueError('Unknown notification category')
+        return values
+
+
+@router.get('/preferences', response_model=PreferencesInput)
+def notification_preferences(user: Principal = Depends(get_principal), db: Session = Depends(get_db)):
+    row = db.execute(text("SELECT categories, sound FROM notification_preferences WHERE user_id = :id"),
+                     {'id': user.id}).mappings().first()
+    return dict(row) if row else PreferencesInput()
+
+
+@router.put('/preferences', response_model=PreferencesInput)
+def update_notification_preferences(data: PreferencesInput, user: Principal = Depends(get_principal),
+                                    db: Session = Depends(get_db)):
+    db.execute(text("""
+        INSERT INTO notification_preferences (user_id, categories, sound)
+        VALUES (:id, CAST(:categories AS jsonb), :sound)
+        ON CONFLICT (user_id) DO UPDATE SET categories = excluded.categories, sound = excluded.sound
+    """), {'id': user.id, 'categories': json.dumps(data.categories), 'sound': data.sound})
+    db.commit()
+    return data

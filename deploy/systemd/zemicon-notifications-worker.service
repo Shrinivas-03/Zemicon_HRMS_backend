@@ -1,0 +1,16 @@
+[Unit]
+Description=Zemicon notification delivery worker
+After=network-online.target rabbitmq-server.service
+Wants=network-online.target
+
+[Service]
+User=ubuntu
+WorkingDirectory=/home/ubuntu/Zemicon_HRMS_backend
+ExecStart=/home/ubuntu/Zemicon_HRMS_backend/.venv/bin/celery -A app.services.notification_worker:celery_app worker -Q notifications --concurrency=2 --loglevel=INFO
+Restart=on-failure
+RestartSec=5
+TimeoutStopSec=160
+NoNewPrivileges=true
+
+[Install]
+WantedBy=multi-user.target

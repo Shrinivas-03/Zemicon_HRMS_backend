@@ -18,6 +18,7 @@ from app.db.session import get_db
 from app.models import (
     ActionPoint,
     Meeting,
+    NotificationRecord,
     MeetingAgendaItem,
     MeetingAttachment,
     MeetingAttendee,
@@ -77,6 +78,21 @@ def _visible_condition(user: Principal):
         MeetingAttendee.user_id == user.id,
     ))
     return or_(public_published, Meeting.created_by == user.id, attendee)
+
+
+def _notify_meeting_participants(db: Session, meeting: Meeting, actor_id: UUID, *, published: bool) -> None:
+    recipients = set(db.scalars(select(MeetingAttendee.user_id).join(
+        Profile, Profile.id == MeetingAttendee.user_id
+    ).where(MeetingAttendee.meeting_id == meeting.id, Profile.is_active.is_(True))))
+    db.add_all([
+        NotificationRecord(
+            user_id=user_id,
+            event_type='mom_published' if published else 'mom_updated',
+            title='Meeting minutes published' if published else 'Meeting minutes updated',
+            message=meeting.title, link_url=f'/meetings/{meeting.id}',
+        )
+        for user_id in recipients - {actor_id}
+    ])
 
 
 def _can_edit(meeting: Meeting, user: Principal) -> bool:
@@ -462,6 +478,8 @@ def create_meeting(data: MeetingUpsert,
     try:
         db.flush()
         _insert_children(db, row, data, user.id)
+        if row.status == 'Published':
+            _notify_meeting_participants(db, row, user.id, published=True)
         db.commit()
     except HTTPException:
         db.rollback()
@@ -493,6 +511,7 @@ def update_meeting(meeting_id: UUID, data: MeetingUpsert,
         raise HTTPException(409, 'A published meeting cannot be changed back to Draft')
     _validate_people(db, data.organizer_id, data.participants)
 
+    was_published = meeting.status == 'Published'
     now = datetime.now(timezone.utc)
     meeting.title = data.title
     meeting.department = data.department
@@ -512,6 +531,8 @@ def update_meeting(meeting_id: UUID, data: MeetingUpsert,
 
     try:
         _sync_children(db, meeting, data, user.id)
+        if meeting.status == 'Published':
+            _notify_meeting_participants(db, meeting, user.id, published=not was_published)
         db.commit()
     except HTTPException:
         db.rollback()
@@ -541,6 +562,7 @@ def publish_meeting(meeting_id: UUID,
     meeting.published_at = now
     meeting.updated_by = user.id
     meeting.updated_at = now
+    _notify_meeting_participants(db, meeting, user.id, published=True)
     db.commit()
     db.refresh(meeting)
     return _meeting_detail(db, meeting)

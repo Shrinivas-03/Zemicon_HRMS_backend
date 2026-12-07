@@ -15,6 +15,14 @@ class Settings(BaseSettings):
     attendance_max_location_accuracy_meters: int = 100
     resend_api_key: str = Field(default='', repr=False)
     resend_from_email: str = 'nexus@zemicon.in'
+    notification_broker_url: str = Field(default='', repr=False)
+    notification_channel_overrides: str = '{}'
+    notification_realtime_url: str = ''
+    notification_realtime_public_key: str = ''
+    notification_realtime_signing_secret: str = Field(default='', repr=False)
+    notification_vapid_public_key: str = ''
+    notification_vapid_private_key: str = Field(default='', repr=False)
+    notification_vapid_subject: str = ''
     supabase_mom_bucket: str = 'mom-attachments'
     mom_attachment_max_bytes: int = 10 * 1024 * 1024
 

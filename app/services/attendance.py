@@ -19,12 +19,13 @@ from app.models import (
     AttendanceChallenge,
     AttendanceEntry,
     LeaveRequest,
-    NotificationRecord,
     Profile,
     Role,
     UserAccount,
     UserRole,
 )
+
+from app.services.notification_policy import notify_once
 
 logger = logging.getLogger(__name__)
 
@@ -770,25 +771,11 @@ def finalize_daily_attendance(
                 )
 
                 for lead in leads:
-                    # Check if an alert notification for this employee and target_date was already created
-                    existing_notif = db.scalar(
-                        select(NotificationRecord).where(
-                            NotificationRecord.user_id == lead.id,
-                            NotificationRecord.event_type == "attendance_consecutive_short_hours",
-                            NotificationRecord.message.contains(f"{target_date.isoformat()}: {working_hours}h"),
-                        )
+                    alerts_generated += notify_once(
+                        db, key=f"{emp.id}:{target_date}", user_id=lead.id,
+                        event_type="attendance_consecutive_short_hours",
+                        title=alert_title, message=alert_message, link_url="/attendance",
                     )
-                    if not existing_notif:
-                        db.add(NotificationRecord(
-                            id=uuid4(),
-                            user_id=lead.id,
-                            event_type="attendance_consecutive_short_hours",
-                            title=alert_title,
-                            message=alert_message,
-                            link_url="/attendance",
-                        ))
-                        alerts_generated += 1
-                        logger.info("Created short-hours alert notification for lead %s", lead.email)
 
         if existing_summary:
             existing_summary.total_hours = working_hours
