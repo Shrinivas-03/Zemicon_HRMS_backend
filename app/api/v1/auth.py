@@ -12,7 +12,7 @@ from sqlalchemy.orm import Session
 
 from app.api.dependencies import AuthIdentity, get_auth_identity
 from app.core.security import (
-    ACCESS_TOKEN_TTL_SECONDS,
+    access_token_ttl_seconds,
     create_access_token,
     dummy_password_hash,
     hash_password,
@@ -75,7 +75,7 @@ def login(data: LoginRequest, request: Request, db: Session = Depends(get_db)):
     return {
         'access_token': create_access_token(str(account.id), account.email, account.token_version),
         'token_type': 'bearer',
-        'expires_in': ACCESS_TOKEN_TTL_SECONDS,
+        'expires_in': access_token_ttl_seconds(),
     }
 
 

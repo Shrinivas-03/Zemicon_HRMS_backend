@@ -40,6 +40,8 @@ The API runs at `http://127.0.0.1:8000`. Health: `/health`; Swagger UI: `/docs`.
 
 ## Authentication and access
 
+New sign-ins last 30 minutes by default. Set `AUTH_SESSION_MINUTES=720` in the backend `.env` for a 12-hour session, then restart FastAPI and sign in again. Accepted values are 30 to 1440 minutes. The browser cookie and signed token use the same lifetime, measured from sign-in. Explicit sign-out continues to revoke the session.
+
 - `POST /api/v1/auth/login` checks the local Argon2id password hash and returns a short-lived signed bearer token. The frontend stores it in an HttpOnly cookie.
 - `POST /api/v1/auth/logout` revokes the current token version.
 - `POST /api/v1/auth/password-reset` requests an email reset link; responses do not reveal whether an account exists.

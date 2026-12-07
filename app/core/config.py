@@ -7,6 +7,7 @@ class Settings(BaseSettings):
     model_config = SettingsConfigDict(env_file='.env', extra='ignore')
     database_url: str = Field(default='', repr=False)
     auth_secret_key: str = Field(default='', repr=False)
+    auth_session_minutes: int = Field(default=30, ge=30, le=1440)
     frontend_origin: str = 'http://localhost:3000'
     app_timezone: str = 'Asia/Kolkata'
     attendance_office_latitude: float = 17.3266944

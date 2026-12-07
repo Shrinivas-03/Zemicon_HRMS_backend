@@ -16,7 +16,9 @@ _password_hasher = PasswordHasher(time_cost=2, memory_cost=19_456, parallelism=1
 _DUMMY_PASSWORD_HASH = _password_hasher.hash(secrets.token_urlsafe(32))
 _JWT_ISSUER = 'zemicon-workspace-api'
 _JWT_AUDIENCE = 'zemicon-workspace'
-ACCESS_TOKEN_TTL_SECONDS = 30 * 60
+
+def access_token_ttl_seconds() -> int:
+    return get_settings().auth_session_minutes * 60
 
 
 def hash_password(password: str) -> str:
@@ -53,7 +55,7 @@ def create_access_token(user_id: str, email: str, token_version: int) -> str:
             'email': email,
             'ver': token_version,
             'iat': now,
-            'exp': now + timedelta(seconds=ACCESS_TOKEN_TTL_SECONDS),
+            'exp': now + timedelta(seconds=access_token_ttl_seconds()),
             'iss': _JWT_ISSUER,
             'aud': _JWT_AUDIENCE,
         },
