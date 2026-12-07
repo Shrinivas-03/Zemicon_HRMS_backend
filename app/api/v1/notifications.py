@@ -1,6 +1,6 @@
 import json
 from datetime import datetime, timedelta, timezone
-from uuid import UUID, uuid4
+from uuid import UUID, uuid4, uuid5
 
 import jwt
 from pydantic import BaseModel, ConfigDict, Field, StrictBool, field_validator
@@ -114,7 +114,8 @@ def delivery_config(user: Principal = Depends(get_principal)):
     """Issue a scoped credential; never expose the workspace session or signing keys."""
     settings = get_settings()
     realtime = None
-    if all((settings.notification_realtime_url, settings.notification_realtime_public_key,
+    if settings.notification_realtime_enabled and all((
+            settings.notification_realtime_url, settings.notification_realtime_public_key,
             settings.notification_realtime_signing_secret)):
         now = datetime.now(timezone.utc)
         realtime = {
@@ -122,9 +123,13 @@ def delivery_config(user: Principal = Depends(get_principal)):
             'key': settings.notification_realtime_public_key,
             'topic': f'workspace-notifications:{user.id}',
             'token': jwt.encode({
-                'sub': str(user.id), 'role': 'workspace_notification_listener', 'aud': 'authenticated',
+                # Use a Realtime-only subject so auth.uid() elsewhere does not
+                # identify this token as a workspace account.
+                'sub': str(uuid5(UUID('33e20094-4273-4a35-9c2b-38b8c9f761e0'), str(user.id))),
+                'role': 'authenticated', 'aud': 'authenticated',
                 'iat': now, 'exp': now + timedelta(minutes=5),
                 'workspace_realtime': 'notifications',
+                'workspace_notification_recipient': str(user.id),
             }, settings.notification_realtime_signing_secret, algorithm='HS256'),
         }
     return {'realtime': realtime, 'push_public_key': settings.notification_vapid_public_key}
@@ -176,6 +181,7 @@ def remove_device(device_id: UUID, user: Principal = Depends(get_principal),
 class PreferencesInput(BaseModel):
     model_config = ConfigDict(extra='forbid')
     sound: StrictBool = True
+    show_details: StrictBool = False
     categories: dict[str, StrictBool] = Field(default_factory=dict, max_length=len(PUSH_CATEGORIES))
 
     @field_validator('categories')
@@ -188,7 +194,7 @@ class PreferencesInput(BaseModel):
 
 @router.get('/preferences', response_model=PreferencesInput)
 def notification_preferences(user: Principal = Depends(get_principal), db: Session = Depends(get_db)):
-    row = db.execute(text("SELECT categories, sound FROM notification_preferences WHERE user_id = :id"),
+    row = db.execute(text("SELECT categories, sound, show_details FROM notification_preferences WHERE user_id = :id"),
                      {'id': user.id}).mappings().first()
     return dict(row) if row else PreferencesInput()
 
@@ -196,10 +202,15 @@ def notification_preferences(user: Principal = Depends(get_principal), db: Sessi
 @router.put('/preferences', response_model=PreferencesInput)
 def update_notification_preferences(data: PreferencesInput, user: Principal = Depends(get_principal),
                                     db: Session = Depends(get_db)):
-    db.execute(text("""
-        INSERT INTO notification_preferences (user_id, categories, sound)
-        VALUES (:id, CAST(:categories AS jsonb), :sound)
-        ON CONFLICT (user_id) DO UPDATE SET categories = excluded.categories, sound = excluded.sound
-    """), {'id': user.id, 'categories': json.dumps(data.categories), 'sound': data.sound})
+    row = db.execute(text("""
+        INSERT INTO notification_preferences (user_id, categories, sound, show_details)
+        VALUES (:id, CAST(:categories AS jsonb), :sound, COALESCE(:show_details, false))
+        ON CONFLICT (user_id) DO UPDATE SET
+            categories = excluded.categories,
+            sound = excluded.sound,
+            show_details = COALESCE(:show_details, notification_preferences.show_details)
+        RETURNING categories, sound, show_details
+    """), {'id': user.id, 'categories': json.dumps(data.categories), 'sound': data.sound,
+           'show_details': data.show_details if 'show_details' in data.model_fields_set else None}).mappings().one()
     db.commit()
-    return data
+    return dict(row)

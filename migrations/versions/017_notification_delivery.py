@@ -66,19 +66,32 @@ def upgrade():
     ))
     if available:
         op.execute("""
-            CREATE ROLE workspace_notification_listener NOLOGIN;
-            GRANT workspace_notification_listener TO authenticator, supabase_admin;
-            GRANT USAGE ON SCHEMA realtime TO workspace_notification_listener;
-            GRANT SELECT ON realtime.messages TO workspace_notification_listener;
+            -- Realtime probes a row as the built-in authenticated role. The topic guard
+            -- must also apply to anon and to any other role with a permissive policy.
             CREATE POLICY workspace_notification_receive ON realtime.messages
-            FOR SELECT TO workspace_notification_listener USING (true);
-            CREATE POLICY workspace_notification_topic_guard ON realtime.messages
-            AS RESTRICTIVE FOR SELECT TO workspace_notification_listener USING (
+            FOR SELECT TO authenticated USING (
                 extension = 'broadcast'
                 AND topic = realtime.topic()
-                AND (current_setting('request.jwt.claims', true)::jsonb ->> 'workspace_realtime') = 'notifications'
+                AND (NULLIF(current_setting('request.jwt.claims', true), '')::jsonb
+                    ->> 'workspace_realtime') = 'notifications'
                 AND topic = 'workspace-notifications:' ||
-                    (current_setting('request.jwt.claims', true)::jsonb ->> 'sub')
+                    (NULLIF(current_setting('request.jwt.claims', true), '')::jsonb
+                    ->> 'workspace_notification_recipient')
+            );
+            CREATE POLICY workspace_notification_topic_guard ON realtime.messages
+            AS RESTRICTIVE FOR SELECT TO PUBLIC USING (
+                CASE WHEN starts_with(topic, 'workspace-notifications:')
+                      OR (NULLIF(current_setting('request.jwt.claims', true), '')::jsonb
+                          ->> 'workspace_realtime') = 'notifications'
+                THEN current_user = 'authenticated'
+                    AND extension = 'broadcast'
+                    AND topic = realtime.topic()
+                    AND (NULLIF(current_setting('request.jwt.claims', true), '')::jsonb
+                        ->> 'workspace_realtime') = 'notifications'
+                    AND topic = 'workspace-notifications:' ||
+                        (NULLIF(current_setting('request.jwt.claims', true), '')::jsonb
+                        ->> 'workspace_notification_recipient')
+                ELSE true END
             );
             CREATE FUNCTION public.signal_workspace_notification() RETURNS trigger
             LANGUAGE plpgsql SECURITY DEFINER SET search_path = '' AS $$
@@ -100,6 +113,23 @@ def upgrade():
             CREATE TRIGGER signal_workspace_notification AFTER INSERT OR UPDATE OF is_read
             ON public.notifications FOR EACH ROW EXECUTE FUNCTION public.signal_workspace_notification();
         """)
+
+        # Preserve other topics for normal clients and prevent client writes to
+        # workspace topics, even if another policy allows writes.
+        writable_topic = """
+            NOT starts_with(topic, 'workspace-notifications:')
+            AND (NULLIF(current_setting('request.jwt.claims', true), '')::jsonb
+                ->> 'workspace_realtime') IS DISTINCT FROM 'notifications'
+        """
+        for action, clauses in (
+            ("INSERT", f"WITH CHECK ({writable_topic})"),
+            ("UPDATE", f"USING ({writable_topic}) WITH CHECK ({writable_topic})"),
+            ("DELETE", f"USING ({writable_topic})"),
+        ):
+            op.execute(f"""
+                CREATE POLICY workspace_notification_no_{action.lower()} ON realtime.messages
+                AS RESTRICTIVE FOR {action} TO anon, authenticated {clauses}
+            """)
 
 
 def downgrade():

@@ -1,26 +1,32 @@
 import base64
 import importlib
+import json
 import os
 from datetime import date
 from uuid import uuid4
 
 from alembic.migration import MigrationContext
 from alembic.operations import Operations
+import jwt
 import pytest
 from cryptography.hazmat.primitives.asymmetric import ec
-from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
+from cryptography.hazmat.primitives.serialization import Encoding, NoEncryption, PrivateFormat, PublicFormat
 from fastapi import HTTPException
 from sqlalchemy import create_engine, select, text
+from sqlalchemy.exc import DBAPIError
 from sqlalchemy.orm import Session
 
 from app.api.dependencies import Principal
-from app.api.v1.notifications import register_device, remove_device
+from app.api.v1.notifications import (
+    PreferencesInput, delivery_config, register_device, remove_device, update_notification_preferences,
+)
+from app.core.config import Settings
 from app.db.base import Base
 from app.models import NotificationRecord, Profile, Role, TaskRecord, UserAccount, UserRole
 from app.services import notification_worker as worker
 from app.services.daily_update_reminders import process_daily_update_reminders
 from app.services.notification_policy import channels_for
-from app.services.notification_push import PushSubscriptionInput, push_endpoint
+from app.services.notification_push import PushSubscriptionInput, load_vapid_signer, push_endpoint
 from app.services.scheduler import process_task_reminders
 
 
@@ -49,6 +55,30 @@ def test_push_destinations_reject_untrusted_hosts(endpoint):
 
 
 @pytest.fixture
+def vapid_pair(tmp_path):
+    private_key = ec.generate_private_key(ec.SECP256R1())
+    key_path = tmp_path / "vapid.pem"
+    key_path.write_bytes(private_key.private_bytes(Encoding.PEM, PrivateFormat.PKCS8, NoEncryption()))
+    public_key = private_key.public_key().public_bytes(Encoding.X962, PublicFormat.UncompressedPoint)
+    return base64.urlsafe_b64encode(public_key).decode().rstrip("="), str(key_path)
+
+
+def test_vapid_preflight_requires_matching_keys_and_contact(vapid_pair, tmp_path):
+    public_key, private_key = vapid_pair
+    subject = "mailto:ops@example.org"
+    assert load_vapid_signer(public_key, private_key, subject)
+    with pytest.raises(ValueError, match="not a readable"):
+        load_vapid_signer(public_key, str(tmp_path / "missing.pem"), subject)
+    other_point = ec.generate_private_key(ec.SECP256R1()).public_key().public_bytes(
+        Encoding.X962, PublicFormat.UncompressedPoint
+    )
+    with pytest.raises(ValueError, match="do not match"):
+        load_vapid_signer(base64.urlsafe_b64encode(other_point).decode(), private_key, subject)
+    with pytest.raises(ValueError, match="valid contact URI"):
+        load_vapid_signer(public_key, private_key, "not-a-uri")
+
+
+@pytest.fixture
 def postgres(monkeypatch):
     url = os.getenv("ZEMICON_TEST_POSTGRES_URL")
     if not url:
@@ -56,28 +86,52 @@ def postgres(monkeypatch):
     engine = create_engine(url)
     with engine.begin() as conn:
         assert conn.scalar(text("SELECT to_regclass('public.profiles')")) is None, "Use an empty disposable database"
-        Base.metadata.create_all(conn)
-        # Minimal local stand-in for the Supabase schema to exercise the actual RLS DDL.
         conn.exec_driver_sql("""
+            CREATE ROLE authenticated NOLOGIN;
+            CREATE ROLE anon NOLOGIN;
+            CREATE ROLE supabase_admin SUPERUSER NOLOGIN;
             CREATE ROLE authenticator NOLOGIN;
-            CREATE ROLE supabase_admin NOLOGIN;
-            CREATE SCHEMA realtime;
+            CREATE ROLE workspace_migrator NOLOGIN NOCREATEROLE NOSUPERUSER;
+            GRANT CREATE, USAGE ON SCHEMA public TO workspace_migrator;
+            CREATE SCHEMA realtime AUTHORIZATION workspace_migrator;
+            SET LOCAL ROLE workspace_migrator;
+        """)
+        Base.metadata.create_all(conn)
+        conn.exec_driver_sql("""
             CREATE TABLE realtime.messages(topic text, extension text, event text, payload jsonb);
             ALTER TABLE realtime.messages ENABLE ROW LEVEL SECURITY;
             CREATE FUNCTION realtime.topic() RETURNS text LANGUAGE sql
                 AS $$ SELECT current_setting('realtime.topic', true) $$;
             CREATE FUNCTION realtime.send(jsonb,text,text,boolean) RETURNS void LANGUAGE sql
                 AS $$ INSERT INTO realtime.messages VALUES ($3, 'broadcast', $2, $1) $$;
+            GRANT USAGE ON SCHEMA realtime TO anon, authenticated;
+            GRANT SELECT, INSERT, UPDATE, DELETE ON realtime.messages TO anon, authenticated;
+            CREATE POLICY unrelated_permissive_policy ON realtime.messages FOR ALL
+                TO PUBLIC USING (true) WITH CHECK (true);
         """)
         module = importlib.import_module("migrations.versions.017_notification_delivery")
+        # Force late policy creation to fail, after the outbox DDL ran. PostgreSQL
+        # must roll back the migration as a unit so the same revision can be retried.
+        with pytest.raises(DBAPIError), conn.begin_nested():
+            conn.exec_driver_sql("""
+                CREATE POLICY workspace_notification_receive ON realtime.messages USING (true)
+            """)
+            with Operations.context(MigrationContext.configure(conn)):
+                module.upgrade()
+        assert conn.scalar(text("SELECT to_regclass('public.notification_outbox')")) is None
+        assert conn.scalar(text("SELECT to_regprocedure('public.queue_workspace_notification()')")) is None
         with Operations.context(MigrationContext.configure(conn)):
             module.upgrade()
+            with pytest.raises(RuntimeError, match="preserve notification delivery history"):
+                module.downgrade()
+            importlib.import_module("migrations.versions.018_notification_details").upgrade()
+        assert conn.scalar(text("SELECT to_regclass('public.notification_outbox')")) is not None
     monkeypatch.setattr(worker, "SessionLocal", lambda: Session(engine))
     yield engine
     engine.dispose()
 
 
-def test_outbox_delivery_and_reminders(postgres, monkeypatch):
+def test_outbox_delivery_and_reminders(postgres, monkeypatch, vapid_pair):
     employee, lead = uuid4(), uuid4()
     with Session(postgres) as db:
         db.add_all([Profile(id=employee, name="Employee", email="e@example.com", is_active=True),
@@ -116,7 +170,6 @@ def test_outbox_delivery_and_reminders(postgres, monkeypatch):
         assert process_daily_update_reminders(db, date.today())["sent"] == 0
 
     emails, pushes = [], []
-    monkeypatch.setattr(worker.settings, "notification_vapid_private_key", "stub")
     monkeypatch.setattr(worker, "webpush", lambda **kwargs: pushes.append(kwargs))
     def send(*args, idempotency_key):
         emails.append(idempotency_key)
@@ -126,16 +179,41 @@ def test_outbox_delivery_and_reminders(postgres, monkeypatch):
     worker._expand()
     worker._expand()
     with Session(postgres) as db:
-        claims = '{"sub":"' + str(employee) + '","workspace_realtime":"notifications"}'
-        db.execute(text("SET LOCAL ROLE workspace_notification_listener"))
+        db.execute(text("INSERT INTO realtime.messages VALUES ('other-room', 'broadcast', 'test', '{}')"))
+        db.execute(text("SET LOCAL ROLE supabase_admin"))
+        db.execute(text("SET LOCAL ROLE authenticated"))
+        own_topic = f"workspace-notifications:{employee}"
+        other_topic = f"workspace-notifications:{lead}"
+        claims = json.dumps({"sub": str(uuid4()), "workspace_realtime": "notifications",
+                             "workspace_notification_recipient": str(employee)})
+        for role, token_claims, topic, expected in (
+            ("authenticated", claims, own_topic, 5),
+            ("authenticated", claims, other_topic, 0),
+            ("authenticated", claims, "other-room", 0),
+            ("authenticated", json.dumps({"sub": str(employee)}), own_topic, 0),
+            ("authenticated", "", own_topic, 0),
+            ("anon", claims, own_topic, 0),
+            ("authenticated", "{}", "other-room", 1),
+        ):
+            db.execute(text("SELECT set_config('role', :role, true)"), {"role": role})
+            db.execute(text("SELECT set_config('request.jwt.claims', :claims, true)"), {"claims": token_claims})
+            db.execute(text("SELECT set_config('realtime.topic', :topic, true)"), {"topic": topic})
+            assert db.scalar(text("SELECT count(*) FROM realtime.messages WHERE topic = :topic"), {"topic": topic}) == expected
+
         db.execute(text("SELECT set_config('request.jwt.claims', :claims, true)"), {"claims": claims})
-        db.execute(text("SELECT set_config('realtime.topic', :topic, true)"),
-                   {"topic": f"workspace-notifications:{employee}"})
-        assert db.scalar(text("SELECT count(*) FROM realtime.messages")) == 5
-        db.execute(text("SELECT set_config('realtime.topic', :topic, true)"),
-                   {"topic": f"workspace-notifications:{lead}"})
-        assert db.scalar(text("SELECT count(*) FROM realtime.messages")) == 0
-    while worker._deliver_one():
+        with pytest.raises(DBAPIError, match="row-level security"), db.begin_nested():
+            db.execute(text("INSERT INTO realtime.messages VALUES (:topic, 'broadcast', 'forged', '{}')"),
+                       {"topic": own_topic})
+    # Missing VAPID credentials defer push jobs without blocking email or consuming retries.
+    while worker._deliver_one(None):
+        pass
+    assert len(emails) == 3
+    assert not pushes
+    with Session(postgres) as db:
+        assert db.scalar(text("""SELECT count(*) FROM notification_deliveries
+            WHERE destination <> 'email' AND state = 'pending' AND attempts = 0""")) == 10
+    vapid_signer = load_vapid_signer(*vapid_pair, "mailto:ops@example.org")
+    while worker._deliver_one(vapid_signer):
         pass
     assert len(emails) == 3
     assert len(pushes) == 10
@@ -144,8 +222,8 @@ def test_outbox_delivery_and_reminders(postgres, monkeypatch):
         assert db.scalar(text("SELECT count(*) FROM notification_deliveries WHERE state = 'pending'")) == 1
         db.execute(text("UPDATE notification_deliveries SET next_attempt = now() WHERE state = 'pending'"))
         db.commit()
-    assert worker._deliver_one()
-    assert not worker._deliver_one()
+    assert worker._deliver_one(vapid_signer)
+    assert not worker._deliver_one(vapid_signer)
     assert emails[-1] == emails[0]
     with Session(postgres) as db:
         assert len(db.scalars(select(NotificationRecord).where(NotificationRecord.email_sent)).all()) == 3
@@ -159,6 +237,24 @@ def test_outbox_delivery_and_reminders(postgres, monkeypatch):
                                             keys={"p256dh": encode(point), "auth": encode(bytes(16))})
         owner = Principal(employee, {"Employee"}, set(), set(), "Employee", "e@example.com")
         other = Principal(lead, {"Lead"}, set(), set(), "Lead", "l@example.com")
+        saved = update_notification_preferences(PreferencesInput(show_details=True), owner, db)
+        assert saved["show_details"] is True
+        saved = update_notification_preferences(PreferencesInput(sound=False), owner, db)
+        assert saved["show_details"] is True
+        db.add(NotificationRecord(
+            user_id=employee, event_type="task_assigned", title="Task assigned",
+            message="Please review the budget.", link_url="/tasks",
+        ))
+        db.commit()
+        worker._expand()
+        while worker._deliver_one(vapid_signer):
+            pass
+        for push in pushes[-2:]:
+            payload = json.loads(push["data"])
+            assert payload["title"] == "Task assigned"
+            assert payload["message"] == "Please review the budget."
+            assert payload["silent"] is True
+
         device_id = register_device(subscription, owner, db)["id"]
         assert register_device(subscription, owner, db)["id"] == device_id
         with pytest.raises(HTTPException) as conflict:
@@ -193,3 +289,23 @@ def test_essential_resend_payloads_keep_invitation_and_recovery_links(monkeypatc
     assert "/accept-invite?token=example" in letters[0]["json"]["text"]
     assert "/reset-password?token=example" in letters[1]["json"]["text"]
     assert all(letter["json"]["to"] == ["e@example.com"] for letter in letters)
+
+
+
+def test_realtime_token_requires_enablement_and_carries_only_recipient_scope(monkeypatch):
+    settings = Settings(_env_file=None, notification_realtime_url="https://example.supabase.co",
+                        notification_realtime_public_key="test-public-key",
+                        notification_realtime_signing_secret="test-signing-key-only-not-production")
+    monkeypatch.setattr("app.api.v1.notifications.get_settings", lambda: settings)
+    user = Principal(uuid4(), {"Employee"}, set(), set(), "Employee", "emp@example.com")
+    assert delivery_config(user)["realtime"] is None
+    settings.notification_realtime_enabled = True
+    config = delivery_config(user)["realtime"]
+    claims = jwt.decode(config["token"], settings.notification_realtime_signing_secret,
+                        algorithms=["HS256"], audience="authenticated")
+    assert claims["role"] == "authenticated"
+    assert claims["sub"] != str(user.id)
+    assert claims["workspace_notification_recipient"] == str(user.id)
+    assert claims["workspace_realtime"] == "notifications"
+    assert claims["exp"] - claims["iat"] == 300
+    assert config["topic"] == f"workspace-notifications:{user.id}"

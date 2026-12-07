@@ -21,15 +21,15 @@ Existing invitation and recovery mail flows retain their response semantics. In 
 
 ## How delivery works
 
-New notification rows create an outbox entry in the same transaction. Private Supabase Broadcast sends only an opaque notification ID on insert and an invalidation on read changes. The browser shares a single connection across the navbar, dashboard and Notifications page. It refreshes through FastAPI after a signal, reconnect or return to the tab. When Realtime is unavailable, visible tabs fetch every 20 seconds. Browser JWTs expire in five minutes and carry a dedicated receive-only database role and the recipient's UUID.
+New notification rows create an outbox entry in the same transaction. Private Supabase Broadcast sends only an opaque notification ID on insert and an invalidation on read changes. The browser shares a single connection across the navbar, dashboard and Notifications page. It refreshes through FastAPI after a signal, reconnect or return to the tab. When Realtime is unavailable, visible tabs fetch every 20 seconds. Browser JWTs expire in five minutes. They use Supabase's built-in `authenticated` role, a separate Realtime subject, and a signed recipient claim. Restrictive policies limit workspace Broadcast reads to the recipient's exact topic and prevent client writes to workspace topics. The migration creates no roles and changes no system role memberships. Realtime's upstream authorization code can switch to the role in a token, but a custom role requires privileges for the hosted service's connection role and is not the documented portable setup. See [Supabase Realtime authorization](https://supabase.com/docs/guides/realtime/authorization) and the [Realtime authorization implementation](https://github.com/supabase/realtime/blob/main/lib/realtime/tenants/authorization.ex).
 
-Celery Beat schedules a drain every ten seconds. The worker expands outbox entries into one unique job per channel destination. PostgreSQL row locks prevent concurrent workers from processing the same job. Transient delivery failures retry with exponential delay up to six attempts. Resend uses a stable idempotency key. Push uses a stable provider topic and browser notification tag. An ambiguous failure after a provider accepts a push can still cause a redelivery. Devices returning HTTP 404 or 410 are removed. Push subscriptions are limited to ten per user, validated against known push provider hosts, and owned by the authenticated registration account. The worker follows no redirects and sends generic device text to keep work details off lock screens.
+Celery Beat schedules a drain every ten seconds. The worker expands outbox entries into one unique job per channel destination. PostgreSQL row locks prevent concurrent workers from processing the same job. Transient delivery failures retry with exponential delay up to six attempts. Resend uses a stable idempotency key. Push uses a stable provider topic and browser notification tag. An ambiguous failure after a provider accepts a push can still cause a redelivery. Devices returning HTTP 404 or 410 are removed. Push subscriptions are limited to ten per user, validated against known push provider hosts, and owned by the authenticated registration account. The worker follows no redirects. Device alerts use generic text by default. Migration 018 adds the **Show full notification details** preference, which includes the title and message in future push alerts on the account’s registered devices. Phone notification settings control whether those details are visible on the lock screen. Very long messages are shortened to fit provider limits.
 
 ## EC2 rollout
 
-1. Configure a staging Supabase project first. Check that `realtime.messages` and `realtime.send(jsonb,text,text,boolean)` exist. Run migrations using the project's PostgreSQL migration owner with permission to create the scoped listener role, grant it to Realtime, and set a policy on `realtime.messages`. Verify that the `workspace_notification_receive` policy and `signal_workspace_notification` trigger exist. Stock PostgreSQL without the Supabase Realtime schema runs with API refresh.
+1. Configure a staging Supabase project first. Check that `realtime.messages` and `realtime.send(jsonb,text,text,boolean)` exist. Run migrations through the Supabase PostgreSQL migration owner (`postgres` on hosted projects) with the documented ability to create policies on `realtime.messages`. Verify the `workspace_notification_receive` and `workspace_notification_topic_guard` policies and the `signal_workspace_notification` trigger. Stock PostgreSQL without the Supabase Realtime schema runs with API refresh.
 2. Configure RabbitMQ on EC2 or a private broker. Bind its listener to loopback for a single-host install, use an application user restricted to its own RabbitMQ vhost, and keep RabbitMQ ports out of public EC2 inbound rules. Use AMQPS for a remote broker.
-3. Put the notification variables from `.env.example` in the backend's existing protected `.env`. Use the Supabase project URL, public publishable or anon key, and a Supabase trusted **legacy JWT signing secret** for the token issuer. The JWT signing secret is distinct from the public/secret API keys and FastAPI's `AUTH_SECRET_KEY`. If the project does not accept that signing method, leave the Realtime settings unset until a trusted signer is configured and tested. Run the cross-user test below before enabling production Realtime. Existing public or permissive Realtime policies on the project should not authorize the workspace topic.
+3. Put the notification variables from `.env.example` in the backend's protected `.env`. Use the Supabase project URL, public publishable or anon key, and a Supabase trusted **legacy JWT signing secret** for the token issuer. Keep the signing secret server-side. Leave `NOTIFICATION_REALTIME_ENABLED=false` until the hosted project is prepared. Supabase services can also accept an `authenticated` JWT outside Realtime, so disable the unused Data API for the Zemicon project ([Supabase instructions](https://supabase.com/docs/guides/api/securing-your-api#disable-the-data-api)). Check that authenticated Storage policies do not grant these tokens access to private files. If another application relies on the Data API, keep Realtime issuance disabled until its Data API and Storage policies explicitly deny workspace notification tokens. Set `NOTIFICATION_REALTIME_ENABLED=true` after these checks, verify the authorized and denied subscriptions in staging, and repeat the configuration for production. Enable private-only channels in Supabase Realtime settings for this project.
 4. Generate VAPID keys once from the backend checkout and copy the printed public key into `NOTIFICATION_VAPID_PUBLIC_KEY`. Keep the private key on the server and set `NOTIFICATION_VAPID_PRIVATE_KEY` to its absolute path. Use a real operator contact such as `mailto:ops@your-company.com` for `NOTIFICATION_VAPID_SUBJECT`. Reuse the same pair across deployments.
 
    ```bash
@@ -62,10 +62,52 @@ Celery Beat schedules a drain every ten seconds. The worker expands outbox entri
 
 6. Open the workspace through its existing HTTPS Nginx URL. The browser loads the Service Worker from `/notification-sw.js` and connects directly to Supabase over WSS. Verify the Supabase certificate and allow that project host in any custom CSP `connect-src`.
 
+## Recovering from the reserved-role migration error
+
+A failure in the original `017` rolls back its DDL under Alembic's PostgreSQL transaction. From the backend checkout containing the correction, run `uv run --locked alembic current`. If it reports `016_daily_update_reminders`, retry `uv run --locked alembic upgrade head`. Confirm that `current` then reports `017_notification_delivery`. Do not stamp the revision, drop delivery tables, or manually grant memberships to Supabase system roles. If the database already reports `017` but lacks the corrected policies, the earlier revision was applied or stamped separately and Alembic will skip it. Leave Realtime issuance disabled and reconcile the policy definitions with a forward migration before enabling it. An intentional downgrade of a successful `017` is blocked because dropping the outbox and delivery tables would lose queued work and device registrations.
+
 ## Verification
 
 Run `uv run --locked pytest tests/test_notification_delivery.py tests/test_notifications_api.py tests/test_leave_notifications.py tests/test_meetings_api.py`. Set `ZEMICON_TEST_POSTGRES_URL` to a fresh disposable PostgreSQL database using the `postgresql+psycopg://` dialect to include the migration, worker, and retry integration test. The test creates schema and data in that database. Run `node --test tests/notification-sw.test.mjs` in the frontend.
 
-On staging, sign in as two users and enroll two browsers on one account. Assign that user a task and approve or reject their leave. Check one history item per event, instant updates, one email and one push per enrolled device. Mark a notification read from the other browser and briefly disconnect/reconnect the first to check synchronization. Attempt to join the other account's private topic using the first account's token. Check that the join is rejected. Then pause RabbitMQ, create an eligible notification, and start it again to check outbox recovery.
+On staging, sign in as two users and enroll two browsers on one account. Assign that user a task and approve or reject their leave. Check one history item per event, instant updates, one email and one push per enrolled device. Mark a notification read from the other browser and briefly disconnect/reconnect the first to check synchronization. With the first account's token, confirm its own private channel joins and a join to the second account's private topic is rejected. Test the workspace topic with a normal token lacking the scope claim, and verify that client Broadcast publishing is denied even on the first account's own topic. Test a private attachment and try to access it directly using the notification token to confirm Storage isolation. Then pause RabbitMQ, create an eligible notification, and start it again to check outbox recovery.
 
 On Android Chrome and an iOS 16.4+ Home Screen installation, check permission denial, enable push from Notifications, then receive an alert while the app is open, in the background, closed, and with the screen locked. Open the notification to verify its route. Remove a device and repeat. Sign out on one device and confirm the other device still receives push. Exercise an invitation and a password reset against a staging Resend account. These live checks require your provider credentials and devices.
+
+## Diagnose a registered phone that receives no push
+
+Seeing an in-app notification confirms the event was saved. Seeing **This device** confirms the browser registered a subscription. Push also requires the worker to create and deliver a job for that subscription.
+
+1. On EC2, check RabbitMQ, Worker, and Beat. The `notifications` queue should have subscribers and Beat should schedule the drain. Run these commands after creating a new task for the affected user.
+
+   ```bash
+   sudo systemctl is-active rabbitmq-server zemicon-notifications-worker zemicon-notifications-beat
+   sudo rabbitmqctl list_queues -p zemicon name messages consumers
+   sudo journalctl -u zemicon-notifications-worker -u zemicon-notifications-beat --since '15 minutes ago' --no-pager
+   ```
+
+2. In the Supabase SQL Editor, check recent task assignments for the affected recipient. Replace the example email in the editor. The result omits subscription URLs, credentials, and recipient details.
+
+   ```sql
+   SELECT n.created_at, o.expanded,
+          (SELECT count(*) FROM public.push_subscriptions s WHERE s.user_id = n.user_id) AS devices,
+          COALESCE(d.state, 'no push job') AS push_state,
+          d.attempts
+   FROM public.notifications n
+   JOIN public.profiles p ON p.id = n.user_id
+   LEFT JOIN public.notification_outbox o ON o.notification_id = n.id
+   LEFT JOIN public.notification_deliveries d
+     ON d.notification_id = n.id AND d.destination <> 'email'
+   WHERE lower(p.email) = lower('employee@example.com') AND n.event_type = 'task_assigned'
+   ORDER BY n.created_at DESC
+   LIMIT 10;
+   ```
+
+   - **No outbox row** for a fresh event. Check migration `017` and the `queue_workspace_notification` trigger.
+   - **`expanded = false`** or **`pending`**. Check the worker and Beat logs for broker, database, or retry errors.
+   - **Expanded with no push job**. Check whether the recipient had a push subscription when the job ran and whether the worker had its VAPID configuration. The corrected worker keeps new push jobs pending when VAPID fails validation and continues sending email. Older events processed without a job need a fresh assignment after setup is fixed.
+   - **Failed**. Check the worker log for the provider HTTP status. Verify that both VAPID keys are from the same pair, the private key file is readable by the service user, and the subject is a valid contact such as `mailto:ops@example.com`.
+   - **Skipped**. Check that the Tasks category is enabled, the account is active, and the phone is still registered. Expired or revoked subscriptions can be removed by the worker.
+   - **Sent**. The provider accepted the push. Check the phone's notification permission, Focus or Do Not Disturb, and whether alerts are allowed on the lock screen. On iPhone or iPad, open Zemicon from the Home Screen installation when enrolling it.
+
+Keep the existing VAPID pair when correcting deployment settings. If you actually rotated the pair, remove the registration for that phone and enable it again using the new public key. Restart the API and the notification worker after editing backend settings.

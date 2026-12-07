@@ -1,11 +1,13 @@
 """Drain the PostgreSQL outbox through the dedicated RabbitMQ Celery queue."""
 
 from datetime import datetime, timedelta, timezone
+from functools import lru_cache
 from html import escape
 import json
 import logging
 
 from celery import Celery
+from py_vapid import Vapid
 from pywebpush import WebPushException, webpush
 import requests
 from sqlalchemy import text
@@ -14,7 +16,7 @@ from app.core.config import get_settings
 from app.db.session import SessionLocal
 from app.services.email import _send_email
 from app.services.notification_policy import channels_for, push_category
-from app.services.notification_push import push_endpoint
+from app.services.notification_push import load_vapid_signer, push_endpoint
 
 logger = logging.getLogger(__name__)
 settings = get_settings()
@@ -49,7 +51,7 @@ def _expand():
         for row in rows:
             channels = channels_for(row.event_type, settings.notification_channel_overrides)
             destinations = ["email"] if "email" in channels else []
-            if "push" in channels and settings.notification_vapid_private_key:
+            if "push" in channels:
                 destinations.extend(str(device) for device in db.scalars(text(
                     "SELECT id FROM push_subscriptions WHERE user_id = :user_id"
                 ), {"user_id": row.user_id}))
@@ -69,7 +71,25 @@ def _route(value):
     return "/notifications"
 
 
-def _send(db, row):
+def _push_payload(row, route: str, *, silent: bool, show_details: bool) -> str:
+    payload = {
+        "id": str(row.id),
+        "route": route,
+        "silent": silent,
+        "timestamp": int(row.created_at.timestamp() * 1000),
+    }
+    if show_details:
+        # Bound the preview so even multibyte text fits within push provider limits.
+        def preview(value: str, limit: int) -> str:
+            return value if len(value) <= limit else f"{value[:limit - 1]}…"
+
+        payload["show_details"] = True
+        payload["title"] = preview(row.title, 120)
+        payload["message"] = preview(row.message, 450)
+    return json.dumps(payload, ensure_ascii=False)
+
+
+def _send(db, row, vapid_signer: Vapid | None):
     if not row.profile_active or not row.account_active:
         return "skipped"
     route = _route(row.link_url)
@@ -82,7 +102,7 @@ def _send(db, row):
                     idempotency_key=f"notification/{row.id}")
         return "sent"
 
-    prefs = db.execute(text("SELECT categories, sound FROM notification_preferences WHERE user_id = :id"),
+    prefs = db.execute(text("SELECT categories, sound, show_details FROM notification_preferences WHERE user_id = :id"),
                        {"id": row.user_id}).mappings().first()
     if prefs and prefs.categories.get(push_category(row.event_type)) is False:
         return "skipped"
@@ -97,16 +117,17 @@ def _send(db, row):
             webpush(
                 subscription_info={"endpoint": device.endpoint,
                                    "keys": {"p256dh": device.p256dh, "auth": device.auth}},
-                data=json.dumps({"id": str(row.id), "route": route,
-                                 "silent": bool(prefs and not prefs.sound),
-                                 "timestamp": int(row.created_at.timestamp() * 1000)}),
-                vapid_private_key=settings.notification_vapid_private_key,
+                data=_push_payload(row, route, silent=bool(prefs and not prefs.sound),
+                                   show_details=bool(prefs and prefs.show_details)),
+                vapid_private_key=vapid_signer,
                 vapid_claims={"sub": settings.notification_vapid_subject},
                 ttl=3600, timeout=10, requests_session=session,
                 headers={"Topic": row.id.hex},
             )
     except WebPushException as exc:
         status = exc.response.status_code if exc.response is not None else None
+        # Only record the status, since the provider URL and response can contain secrets.
+        logger.warning("Push provider rejected delivery: id=%s status=%s", row.id, status)
         if status in (404, 410):
             db.execute(text("DELETE FROM push_subscriptions WHERE id = CAST(:id AS uuid)"),
                        {"id": row.destination})
@@ -117,7 +138,7 @@ def _send(db, row):
     return "sent"
 
 
-def _deliver_one():
+def _deliver_one(vapid_signer: Vapid | None):
     with SessionLocal() as db:
         row = db.execute(text("""
             SELECT n.id, n.event_type, n.title, n.message, n.link_url, n.created_at, n.user_id,
@@ -126,13 +147,14 @@ def _deliver_one():
             FROM notification_deliveries d JOIN notifications n ON n.id = d.notification_id
             JOIN profiles p ON p.id = n.user_id LEFT JOIN users u ON u.id = p.id
             WHERE d.state = 'pending' AND d.next_attempt <= now()
+              AND (:push_available OR d.destination = 'email')
             ORDER BY d.next_attempt LIMIT 1 FOR UPDATE OF d SKIP LOCKED
-        """)).mappings().first()
+        """), {"push_available": vapid_signer is not None}).mappings().first()
         if row is None:
             return False
         attempts = row.attempts + 1
         try:
-            state = _send(db, row)
+            state = _send(db, row, vapid_signer)
         except Exception:
             state = "failed" if attempts >= 6 else "pending"
             # Provider error text can contain private URLs or subscription keys.
@@ -149,6 +171,11 @@ def _deliver_one():
         return True
 
 
+@lru_cache(maxsize=8)
+def _warn_invalid_push_config(reason: str) -> None:
+    logger.warning("Push deliveries remain queued: %s", reason)
+
+
 @celery_app.task(name="workspace.notifications.drain", time_limit=150)
 def drain_notifications():
     if not settings.notification_broker_url:
@@ -156,6 +183,19 @@ def drain_notifications():
     # Validate the configuration before taking any pending rows.
     channels_for("__configuration_check__", settings.notification_channel_overrides)
     _expand()
+    vapid_signer = None
+    try:
+        vapid_signer = load_vapid_signer(
+            settings.notification_vapid_public_key, settings.notification_vapid_private_key,
+            settings.notification_vapid_subject,
+        )
+    except ValueError as exc:
+        with SessionLocal() as db:
+            if db.scalar(text("""
+                SELECT EXISTS (SELECT 1 FROM notification_deliveries
+                WHERE state = 'pending' AND destination <> 'email')
+            """)):
+                _warn_invalid_push_config(str(exc))
     for _ in range(5):
-        if not _deliver_one():
+        if not _deliver_one(vapid_signer):
             break
