@@ -62,9 +62,20 @@ class Task(BaseModel):
     created_at: datetime = Field(default_factory=datetime.utcnow)
     updated_at: datetime = Field(default_factory=datetime.utcnow)
 
+class TaskAssigneeOption(BaseModel):
+    id: uuid.UUID
+    name: str
+    employee_code: str | None
+
+
+class TaskCreateLink(BaseModel):
+    title: str = Field(default="Link", max_length=300)
+    url: str = Field(max_length=2048)
+
+
 class TaskCreateRequest(BaseModel):
-    title: str
-    description: Optional[str] = ""
+    title: str = Field(max_length=250)
+    description: Optional[str] = Field(default="", max_length=10000)
     assigned_to_id: Optional[str] = None
     assigned_to_name: Optional[str] = None
     assigned_to_ids: Optional[List[str]] = Field(default=None, min_length=1, max_length=100)
@@ -73,11 +84,11 @@ class TaskCreateRequest(BaseModel):
     start_date: Optional[str] = None
     due_date: Optional[str] = None
     is_hidden: bool = False
-    links: Optional[List[dict]] = Field(default_factory=list)
+    links: Optional[List[TaskCreateLink]] = Field(default_factory=list, max_length=20)
 
 class TaskUpdateRequest(BaseModel):
-    title: Optional[str] = None
-    description: Optional[str] = None
+    title: Optional[str] = Field(default=None, max_length=250)
+    description: Optional[str] = Field(default=None, max_length=10000)
     assigned_to_id: Optional[str] = None
     assigned_to_name: Optional[str] = None
     assigned_to_ids: Optional[List[str]] = Field(default=None, min_length=1, max_length=100)

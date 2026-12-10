@@ -54,7 +54,7 @@ New sign-ins last 30 minutes by default. Set `AUTH_SESSION_MINUTES=720` in the b
 - `/api/v1/meetings` provides MoM list, detail, draft, publish, archive, and private attachment operations. Hidden MoMs are filtered in database queries according to creator, attendee, Lead, and Admin access.
 - `/api/v1/dashboard/summary` returns role-scoped employee, team, leave, task, and meeting counts for the dashboards.
 - `/api/v1/tasks/from-action-point/{action_point_id}` creates and links a task transactionally; it uses the shared task creation service and assignment notification flow.
-- `/api/v1/tasks` continues to provide the existing task API.
+- Any active workspace member can create tasks for other active members through `POST /api/v1/tasks`. `GET /api/v1/tasks/assignees` provides names and employee codes for the picker. Creating tasks and reassigning them to new recipients share a limit of 20 actions per account per hour.
 
 Supabase may still be configured for the existing database or task data adapter, but Supabase Auth keys are not needed for application authentication. Do not expose any Supabase secret key to the frontend.
 
@@ -75,6 +75,10 @@ uv run alembic upgrade head
 For phone testing during local development, expose the frontend through HTTPS (for example, your existing ngrok tunnel) and open the workspace on the computer through that same public URL. The QR uses that origin. The phone must open the small capture page in its browser so the browser can request GPS; a QR image alone cannot read device location. Browser GPS is an attendance signal and can be inaccurate or spoofed; do not treat this geofence as proof of physical presence.
 
 Both QR completion endpoints cap request bodies at 8 KiB. The application does not apply IP-based throttling to the public completion routes; configure request-rate limits at the deployment ingress/reverse proxy for `POST /api/attendance/scan` and `POST /api/v1/attendance/challenges/complete`. The per-user challenge-creation limit applies only to authenticated QR issuance, not public completion.
+
+## Attendance exclusions
+
+Apply Alembic revision `019_attendance_exclusions` before starting the updated API and Celery worker. In **Settings → Attendance exclusions**, an Admin can add a workspace email to disable attendance access and exclude that email from attendance reporting and short-hours checks from the current workspace date. Removing the email resumes tracking on the removal date. Previous exclusions and existing attendance records are retained.
 
 ## Existing Admin account
 

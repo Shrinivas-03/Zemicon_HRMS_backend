@@ -1,13 +1,20 @@
 from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
 from uuid import uuid4
+from zoneinfo import ZoneInfo
 
 import pytest
+from fastapi.testclient import TestClient
 from sqlalchemy import create_engine, select
 from sqlalchemy.orm import Session
 from sqlalchemy.pool import StaticPool
 
+from app.api.dependencies import Principal, get_principal
+from app.api.v1 import attendance as attendance_api
+from app.api.v1.reports import _attendance_report, _date_series
 from app.db.base import Base
+from app.db.session import get_db
+from app.main import app
 from app.models import (
     AttendanceDailySummary,
     AttendanceEntry,
@@ -31,6 +38,119 @@ def db_session():
     Base.metadata.create_all(engine)
     with Session(engine) as session:
         yield session
+
+
+def test_admin_exclusion_disables_attendance_and_revokes_outstanding_qr(db_session, monkeypatch):
+    employee_id, admin_id = uuid4(), uuid4()
+    db_session.add_all([
+        Profile(id=employee_id, name="Employee", email="employee@example.com"),
+        Profile(id=admin_id, name="Admin", email="admin@example.com"),
+    ])
+    db_session.commit()
+
+    current = Principal(employee_id, {"Employee"}, set(), set())
+    monkeypatch.setitem(app.dependency_overrides, get_db, lambda: db_session)
+    monkeypatch.setitem(app.dependency_overrides, get_principal, lambda: current)
+    client = TestClient(app)
+    path = "/api/v1/attendance"
+    request = {"email": "EmPlOyEe@example.COM"}
+
+    assert client.get(f"{path}/exclusions").status_code == 403
+    assert client.post(f"{path}/exclusions", json=request).status_code == 403
+    assert client.request("DELETE", f"{path}/exclusions", json=request).status_code == 403
+    assert client.get("/api/v1/auth/me").json()["attendance_enabled"] is True
+    qr = client.post(f"{path}/challenges", json={"action": "entry"})
+    assert qr.status_code == 200
+    challenge_id = qr.json()["id"]
+    challenge = {
+        "challenge_token": qr.json()["challenge_token"],
+        "location": {"latitude": 0, "longitude": 0, "accuracy_meters": 1},
+    }
+
+    current = Principal(admin_id, {"Admin"}, set(), set())
+    assert client.post(f"{path}/exclusions", json=request).status_code == 201
+    assert client.post(f"{path}/exclusions", json=request).status_code == 201
+    assert client.get(f"{path}/exclusions").json() == [{"email": "employee@example.com"}]
+
+    current = Principal(employee_id, {"Employee"}, set(), set())
+    assert client.get("/api/v1/auth/me").json()["attendance_enabled"] is False
+    assert client.get(f"{path}/today").status_code == 403
+    assert client.get(f"{path}/my-history").status_code == 403
+    assert client.post(f"{path}/challenges", json={"action": "entry"}).status_code == 403
+    assert client.get(f"{path}/challenges/{challenge_id}/status").status_code == 403
+    assert client.post(f"{path}/challenges/complete", json=challenge).status_code == 404
+
+    current = Principal(admin_id, {"Admin"}, set(), set())
+    assert client.request("DELETE", f"{path}/exclusions", json=request).status_code == 204
+    assert client.get(f"{path}/exclusions").json() == []
+    current = Principal(employee_id, {"Employee"}, set(), set())
+    assert client.get("/api/v1/auth/me").json()["attendance_enabled"] is True
+    assert client.get(f"{path}/today").status_code == 200
+    assert client.post(f"{path}/challenges/complete", json=challenge).status_code == 404
+
+
+def test_historical_exemption_does_not_count_as_absence_or_continue_short_streak(db_session, monkeypatch):
+    employee_id, admin_id, role_id = uuid4(), uuid4(), uuid4()
+    lead_id, lead_role_id = uuid4(), uuid4()
+    db_session.add_all([
+        Profile(id=employee_id, name="Employee", email="employee@example.com"),
+        Profile(id=admin_id, name="Admin", email="admin@example.com"),
+        Profile(id=lead_id, name="Lead", email="lead@example.com"),
+        Role(id=role_id, name="Employee"),
+        Role(id=lead_role_id, name="Lead"),
+    ])
+    db_session.flush()
+    db_session.add_all([
+        UserRole(user_id=employee_id, role_id=role_id),
+        UserRole(user_id=lead_id, role_id=lead_role_id),
+    ])
+    db_session.commit()
+
+    prior_day = date(2026, 11, 23)
+    exclusion_day = date(2026, 11, 24)
+    resumed_day = date(2026, 11, 25)
+    admin = Principal(admin_id, {"Admin"}, set(), set())
+    monkeypatch.setitem(app.dependency_overrides, get_db, lambda: db_session)
+    monkeypatch.setitem(app.dependency_overrides, get_principal, lambda: admin)
+    monkeypatch.setattr(attendance_api, "get_current_date", lambda: exclusion_day)
+    client = TestClient(app)
+    path = "/api/v1/attendance"
+    request = {"email": "employee@example.com"}
+
+    finalize_daily_attendance(db_session, prior_day, employee_ids=[employee_id])
+    assert client.post(f"{path}/exclusions", json=request).status_code == 201
+    overview = client.get(f"{path}/organization", params={"target_date": exclusion_day.isoformat()})
+    assert overview.status_code == 200
+    assert str(employee_id) not in {person["user_id"] for person in overview.json()["employees"]}
+    stats = finalize_daily_attendance(db_session, exclusion_day, employee_ids=[employee_id])
+    assert stats["employees_processed"] == 0
+
+    monkeypatch.setattr(attendance_api, "get_current_date", lambda: resumed_day)
+    assert client.request("DELETE", f"{path}/exclusions", json=request).status_code == 204
+    finalize_daily_attendance(db_session, resumed_day, employee_ids=[employee_id])
+    summaries = db_session.scalars(
+        select(AttendanceDailySummary)
+        .where(AttendanceDailySummary.user_id == employee_id)
+        .order_by(AttendanceDailySummary.date)
+    ).all()
+    assert [(summary.date, summary.consecutive_short_days_count) for summary in summaries] == [
+        (prior_day, 1),
+        (resumed_day, 1),
+    ]
+    daily = _date_series(prior_day, resumed_day)
+    report = _attendance_report(
+        db_session, admin, prior_day, resumed_day, ZoneInfo("Asia/Kolkata"),
+        resumed_day + timedelta(days=1), daily,
+    )
+    assert report["eligible_employee_days"] == 2
+    assert daily[exclusion_day]["attendance_eligible"] == 0
+
+    next_day = resumed_day + timedelta(days=1)
+    monkeypatch.setattr(attendance_api, "get_current_date", lambda: next_day)
+    assert client.post(f"{path}/exclusions", json={"email": "lead@example.com"}).status_code == 201
+    stats = finalize_daily_attendance(db_session, next_day, employee_ids=[employee_id])
+    assert stats["short_hours_detected"] == 1
+    assert stats["alerts_generated"] == 0
 
 
 def test_attendance_entry_and_exit_flow(db_session: Session):

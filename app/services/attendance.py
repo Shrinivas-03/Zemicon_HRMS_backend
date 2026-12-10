@@ -18,6 +18,7 @@ from app.models import (
     AttendanceDailySummary,
     AttendanceChallenge,
     AttendanceEntry,
+    AttendanceExclusion,
     LeaveRequest,
     Profile,
     Role,
@@ -25,6 +26,7 @@ from app.models import (
     UserRole,
 )
 
+from app.services.attendance_exclusions import attendance_eligible_profile, require_attendance_enabled
 from app.services.notification_policy import notify_once
 
 logger = logging.getLogger(__name__)
@@ -59,6 +61,7 @@ def create_attendance_challenge(db: Session, user_id: UUID, action: str) -> dict
     )
     if profile_id is None:
         raise HTTPException(404, "Attendance user not found")
+    require_attendance_enabled(db, user_id)
 
     # Challenges are valid for only two minutes. Keep a short audit window,
     # while deleting stale rows on the indexed expiry column during issuance.
@@ -192,6 +195,7 @@ def complete_attendance_challenge(db: Session, token: str, location: dict) -> di
     }
     if "admin" in current_roles or not current_roles.intersection({"employee", "lead"}):
         raise HTTPException(403, "An active Employee or Lead account is required for attendance")
+    require_attendance_enabled(db, challenge_user_id)
 
     challenge = db.scalar(
         select(AttendanceChallenge)
@@ -297,7 +301,11 @@ def _find_leads_for_employee(db: Session, _employee_id: UUID) -> list[Profile]:
         select(Profile)
         .join(UserRole, UserRole.user_id == Profile.id)
         .join(Role, Role.id == UserRole.role_id)
-        .where(func.lower(Role.name) == "lead", Profile.is_active.is_(True))
+        .where(
+            func.lower(Role.name) == "lead",
+            Profile.is_active.is_(True),
+            attendance_eligible_profile(),
+        )
         .distinct()
         .order_by(Profile.id)
     ).all()
@@ -364,6 +372,7 @@ def record_entry(
     accuracy_meters: float | None = None,
 ) -> dict:
     """Record daily clock-in timestamp. Enforces 1 entry per day."""
+    require_attendance_enabled(db, user_id)
     tz_str = tz_name or get_settings().app_timezone or "Asia/Kolkata"
     today = get_current_date(tz_str)
     now_utc = datetime.now(timezone.utc)
@@ -406,6 +415,7 @@ def record_exit(
     accuracy_meters: float | None = None,
 ) -> dict:
     """Record daily clock-out timestamp. Prevents exit before entry and calculates working hours."""
+    require_attendance_enabled(db, user_id)
     tz_str = tz_name or get_settings().app_timezone or "Asia/Kolkata"
     today = get_current_date(tz_str)
     now_utc = datetime.now(timezone.utc)
@@ -466,20 +476,24 @@ def get_employee_attendance_history(
     """Return employee attendance history and analytics across a date range."""
     entries = db.scalars(
         select(AttendanceEntry)
+        .join(Profile, Profile.id == AttendanceEntry.user_id)
         .where(
             AttendanceEntry.user_id == user_id,
             AttendanceEntry.date >= start_date,
             AttendanceEntry.date <= end_date,
+            attendance_eligible_profile(AttendanceEntry.date),
         )
         .order_by(AttendanceEntry.date.desc())
     ).all()
 
     summaries = db.scalars(
         select(AttendanceDailySummary)
+        .join(Profile, Profile.id == AttendanceDailySummary.user_id)
         .where(
             AttendanceDailySummary.user_id == user_id,
             AttendanceDailySummary.date >= start_date,
             AttendanceDailySummary.date <= end_date,
+            attendance_eligible_profile(AttendanceDailySummary.date),
         )
         .order_by(AttendanceDailySummary.date.desc())
     ).all()
@@ -559,7 +573,9 @@ def get_organization_attendance_overview(
     employee_only: bool = False,
 ) -> dict:
     """Return organization-wide attendance analytics, optionally limited to employees."""
-    employee_query = select(Profile).where(Profile.is_active.is_(True))
+    employee_query = select(Profile).where(
+        Profile.is_active.is_(True), attendance_eligible_profile(target_date)
+    )
     if employee_only:
         employee_role_users = select(UserRole.user_id).join(Role, Role.id == UserRole.role_id).where(
             func.lower(Role.name) == "employee"
@@ -682,7 +698,15 @@ def finalize_daily_attendance(
                 "alerts_generated": 0,
             }
         employee_query = employee_query.where(Profile.id.in_(employee_ids))
-    active_employees = db.scalars(employee_query).all()
+    # Serialize report writes with an admin changing the exclusion list and
+    # recheck the exclusion after locks are held under READ COMMITTED.
+    candidates = db.scalars(employee_query.order_by(Profile.id).with_for_update(key_share=True)).all()
+    active_employees = db.scalars(
+        select(Profile).where(
+            Profile.id.in_([person.id for person in candidates]),
+            attendance_eligible_profile(target_date),
+        ).order_by(Profile.id)
+    ).all()
     active_employee_ids = [employee.id for employee in active_employees]
     leave_ids = _full_day_leave_ids(db, active_employee_ids, target_date, tz_name)
     entries = db.scalars(
@@ -745,12 +769,22 @@ def finalize_daily_attendance(
             consecutive_count = 0
         else:
             short_hours_detected += 1
-            # Find previous working day summary (excluding weekends and approved leaves)
+            # Do not resume a short-hours streak from before an exclusion.
+            last_exclusion_end = (
+                select(func.max(AttendanceExclusion.ends_on))
+                .where(
+                    AttendanceExclusion.email == emp.email.strip().casefold(),
+                    AttendanceExclusion.ends_on > AttendanceExclusion.starts_on,
+                    AttendanceExclusion.ends_on <= target_date,
+                )
+                .scalar_subquery()
+            )
             prev_summary = db.scalar(
                 select(AttendanceDailySummary)
                 .where(
                     AttendanceDailySummary.user_id == emp.id,
                     AttendanceDailySummary.date < target_date,
+                    AttendanceDailySummary.date >= func.coalesce(last_exclusion_end, date.min),
                     AttendanceDailySummary.leave_status.is_(None),
                 )
                 .order_by(AttendanceDailySummary.date.desc())

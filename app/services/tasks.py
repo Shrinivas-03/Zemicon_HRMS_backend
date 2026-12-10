@@ -22,21 +22,26 @@ from app.models import (
     UserAccount,
 )
 from app.schemas.meetings import ActionPointTaskCreate
-from app.schemas.tasks import Task, TaskCreateRequest, TaskLink, TaskPriority, TaskStatus, TaskUpdate, TaskUpdateRequest
+from app.schemas.tasks import Task, TaskAssigneeOption, TaskCreateLink, TaskCreateRequest, TaskLink, TaskPriority, TaskStatus, TaskUpdate, TaskUpdateRequest
 
 
 
-def _enforce_task_creation_limit(db: Session, principal: Principal) -> None:
+def _lock_task_sender(db: Session, principal: Principal) -> None:
+    # Serialize a creator's requests without blocking foreign keys that reference their profile.
+    db.scalar(select(Profile.id).where(Profile.id == principal.id).with_for_update(key_share=True))
+
+
+def _enforce_task_assignment_limit(db: Session, principal: Principal) -> None:
     since = datetime.now(timezone.utc) - timedelta(hours=1)
     created_count = db.scalar(
         select(func.count(AuditLog.id)).where(
             AuditLog.actor_id == principal.id,
-            AuditLog.action.in_(("task_created", "mom_action_point_task_created")),
+            AuditLog.action.in_(("task_created", "mom_action_point_task_created", "task_reassigned")),
             AuditLog.created_at >= since,
         )
     ) or 0
     if created_count >= 20:
-        raise HTTPException(429, "Task creation limit reached. Try again later.")
+        raise HTTPException(429, "Task creation and assignment limit reached. Try again later.")
 
 
 def _active_creator(db: Session, principal: Principal) -> Profile:
@@ -52,6 +57,16 @@ def _active_assignee(db: Session, user_id: UUID) -> Profile:
     if not profile or not profile.is_active or not account or not account.is_active:
         raise HTTPException(422, 'Choose an active workspace member as the task assignee')
     return profile
+
+
+def list_task_assignees(db: Session) -> list[TaskAssigneeOption]:
+    rows = db.execute(
+        select(Profile.id, Profile.name, Profile.employee_code)
+        .join(UserAccount, UserAccount.id == Profile.id)
+        .where(Profile.is_active.is_(True), UserAccount.is_active.is_(True))
+        .order_by(func.lower(Profile.name), Profile.id)
+    )
+    return [TaskAssigneeOption(id=id_, name=name, employee_code=code) for id_, name, code in rows]
 
 
 def _resolve_assignees(db: Session, requested_ids: list[str | UUID] | None,
@@ -77,14 +92,14 @@ def _parse_date(value: str | None, field: str) -> date | None:
         raise HTTPException(422, f'{field} must be a valid ISO date') from None
 
 
-def _parse_links(raw_links: list[dict] | None) -> list[tuple[str, str]]:
+def _parse_links(raw_links: list[TaskCreateLink] | None) -> list[tuple[str, str]]:
     links: list[tuple[str, str]] = []
     for item in raw_links or []:
-        if not isinstance(item, dict):
+        title, url = item.title.strip(), item.url.strip()
+        try:
+            parsed = urlparse(url)
+        except ValueError:
             continue
-        title = str(item.get('title') or 'Link').strip()[:300]
-        url = str(item.get('url') or '').strip()
-        parsed = urlparse(url)
         if parsed.scheme in {'http', 'https'} and parsed.netloc:
             links.append((title or 'Link', url))
     return links
@@ -205,11 +220,10 @@ def _task_response(db: Session, task: TaskRecord, update: TaskUpdateRecord, link
 
 def create_workspace_task(db: Session, data: TaskCreateRequest, principal: Principal,
                           request: Request) -> Task:
-    if not ({'Lead', 'Admin'} & principal.roles):
-        raise HTTPException(403, 'Lead or Admin role required')
     if not data.title.strip():
         raise HTTPException(400, 'Title cannot be empty')
-    _enforce_task_creation_limit(db, principal)
+    _lock_task_sender(db, principal)
+    _enforce_task_assignment_limit(db, principal)
     creator = _active_creator(db, principal)
     assignees = _resolve_assignees(db, data.assigned_to_ids, data.assigned_to_id)
     start_date = _parse_date(data.start_date, 'Start date')
@@ -257,7 +271,8 @@ def create_task_from_action_point(
     if not ({'Lead', 'Admin'} & principal.roles):
         raise HTTPException(403, 'Lead or Admin role required')
 
-    _enforce_task_creation_limit(db, principal)
+    _lock_task_sender(db, principal)
+    _enforce_task_assignment_limit(db, principal)
 
     point = db.scalar(select(ActionPoint).where(ActionPoint.id == action_point_id).with_for_update())
     if point is None:
@@ -310,6 +325,10 @@ def update_workspace_task(
 ) -> Task:
     """Allow a current assignee to edit task details, including reassignment."""
     actor = _active_creator(db, principal)
+    fields = data.model_fields_set
+    changes_assignees = 'assigned_to_ids' in fields or ('assigned_to_id' in fields and data.assigned_to_id is not None)
+    if changes_assignees:
+        _lock_task_sender(db, principal)
     task = db.scalar(select(TaskRecord).where(TaskRecord.id == task_id).with_for_update())
     if task is None:
         raise HTTPException(404, 'Task not found')
@@ -325,7 +344,6 @@ def update_workspace_task(
     if actor.id not in current_assignee_ids:
         raise HTTPException(403, 'Only a current task assignee can edit task details')
 
-    fields = data.model_fields_set
     changed_details: list[str] = []
     newly_assigned: list[Profile] = []
 
@@ -343,7 +361,7 @@ def update_workspace_task(
             changed_details.append('Description updated')
             task.description = cleaned_desc
 
-    if 'assigned_to_ids' in fields or ('assigned_to_id' in fields and data.assigned_to_id is not None):
+    if changes_assignees:
         assignees = _resolve_assignees(db, data.assigned_to_ids, data.assigned_to_id)
         new_ids = {user.id for user in assignees}
         if new_ids != current_assignee_ids:
@@ -352,9 +370,14 @@ def update_workspace_task(
             new_names = ', '.join(profile.name for profile in assignees)
             changed_details.append(f'Assignees: {old_names} → {new_names}')
             newly_assigned = [profile for profile in assignees if profile.id not in current_assignee_ids]
+            if newly_assigned:
+                _enforce_task_assignment_limit(db, principal)
+                db.add(AuditLog(actor_id=actor.id, action='task_reassigned', record_type='task', record_id=str(task.id)))
             for row in assignment_rows:
-                db.delete(row)
-            db.add_all([TaskAssigneeRecord(task_id=task.id, user_id=user.id) for user in assignees])
+                if row.user_id not in new_ids:
+                    db.delete(row)
+            linked_ids = {row.user_id for row in assignment_rows}
+            db.add_all(TaskAssigneeRecord(task_id=task.id, user_id=user.id) for user in assignees if user.id not in linked_ids)
             task.assigned_to_id = assignees[0].id
             task.assigned_to_name = assignees[0].name
 
@@ -402,7 +425,7 @@ def update_workspace_task(
                 comment=f'Task updated by {actor.name}: {changes_summary}.',
             )
         )
-        current_ids = new_ids if 'assigned_to_ids' in fields or ('assigned_to_id' in fields and data.assigned_to_id is not None) else current_assignee_ids
+        current_ids = new_ids if changes_assignees else current_assignee_ids
         for user_id in current_ids:
             is_newly_assigned = user_id in {profile.id for profile in newly_assigned}
             notifications.append(NotificationRecord(

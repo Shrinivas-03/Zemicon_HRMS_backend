@@ -6,7 +6,7 @@ from typing import Optional
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
-from pydantic import ValidationError
+from pydantic import BaseModel, ConfigDict, EmailStr, ValidationError
 from sqlalchemy.orm import Session
 
 from app.api.dependencies import (
@@ -31,14 +31,62 @@ from app.services.attendance import (
     get_team_attendance_overview,
     get_today_attendance,
 )
+from app.services.attendance_exclusions import (
+    add_attendance_exclusion,
+    list_attendance_exclusions,
+    remove_attendance_exclusion,
+    require_attendance_enabled,
+)
 
 router = APIRouter(prefix="/attendance", tags=["attendance"])
 MAX_ATTENDANCE_QR_COMPLETION_BODY_BYTES = 8 * 1024
 
 
+class AttendanceExclusionRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    email: EmailStr
+
+
+def require_attendance_viewer(
+    user: Principal = Depends(get_principal),
+    db: Session = Depends(get_db),
+) -> Principal:
+    require_attendance_enabled(db, user.id)
+    return user
+
+
+@router.get("/exclusions")
+def get_attendance_exclusions(
+    user: Principal = Depends(require_admin),
+    db: Session = Depends(get_db),
+):
+    return [{"email": email} for email in list_attendance_exclusions(db)]
+
+
+@router.post("/exclusions", status_code=201)
+def create_attendance_exclusion(
+    data: AttendanceExclusionRequest,
+    user: Principal = Depends(require_admin),
+    db: Session = Depends(get_db),
+):
+    email = str(data.email).casefold()
+    add_attendance_exclusion(db, email, get_current_date(), user.id)
+    return {"email": email}
+
+
+@router.delete("/exclusions", status_code=204)
+def delete_attendance_exclusion(
+    data: AttendanceExclusionRequest,
+    user: Principal = Depends(require_admin),
+    db: Session = Depends(get_db),
+):
+    remove_attendance_exclusion(db, str(data.email).casefold(), get_current_date(), user.id)
+
+
 @router.get("/today")
 def get_today_status(
-    user: Principal = Depends(get_principal),
+    user: Principal = Depends(require_attendance_viewer),
     db: Session = Depends(get_db),
 ):
     """Retrieve today's attendance record and clock-in/out status for the logged-in employee."""
@@ -60,7 +108,7 @@ def create_attendance_qr(
 @router.get("/challenges/{challenge_id}/status")
 def get_attendance_qr_status(
     challenge_id: UUID,
-    user: Principal = Depends(get_principal),
+    user: Principal = Depends(require_attendance_viewer),
     db: Session = Depends(get_db),
 ):
     """Return only the signed-in owner's status for a QR challenge."""
@@ -156,7 +204,7 @@ def clock_out(
 def get_my_attendance_history(
     start_date: Optional[date] = Query(default=None),
     end_date: Optional[date] = Query(default=None),
-    user: Principal = Depends(get_principal),
+    user: Principal = Depends(require_attendance_viewer),
     db: Session = Depends(get_db),
 ):
     """
@@ -179,6 +227,7 @@ def get_team_attendance(
     db: Session = Depends(get_db),
 ):
     """Deprecated compatibility alias for organization-wide employee attendance."""
+    require_attendance_enabled(db, user.id)
     if target_date is None:
         target_date = get_current_date()
     return get_team_attendance_overview(db, None, target_date)
@@ -191,6 +240,7 @@ def get_organization_attendance(
     db: Session = Depends(get_db),
 ):
     """Leads and Admins view organization-wide attendance reports and analytics."""
+    require_attendance_enabled(db, user.id)
     if target_date is None:
         target_date = get_current_date()
 
@@ -209,6 +259,7 @@ def trigger_daily_finalization(
     Finalize daily attendance records, calculate working hours, update analytics,
     and evaluate consecutive short-hours alert rule (<9h on 2 consecutive working days).
     """
+    require_attendance_enabled(db, user.id)
     today = get_current_date()
     if target_date is not None and target_date != today:
         raise HTTPException(422, "Manual finalization is limited to today")

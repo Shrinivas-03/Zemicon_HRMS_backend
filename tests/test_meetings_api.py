@@ -13,6 +13,7 @@ from app.db.session import get_db
 from app.main import app
 from app.models import (
     ActionPoint,
+    AuditLog,
     Meeting,
     MeetingAttachment,
     NotificationRecord,
@@ -289,6 +290,55 @@ def test_existing_task_api_uses_shared_assignment_notification_service(workspace
         assert notification.event_type == 'task_assigned'
         assert not notification.email_sent
         assert 'Prepare a deployment checklist' in notification.message
+
+
+def test_employee_can_assign_a_hidden_task_to_a_lead_and_admin(workspace):
+    client, current, ids, engine = workspace
+    with Session(engine) as db:
+        db.get(UserAccount, ids["assignee"]).is_active = False
+        db.commit()
+
+    options = client.get("/api/v1/tasks/assignees")
+    assert options.status_code == 200
+    assert {row["id"] for row in options.json()} == {
+        str(user_id) for key, user_id in ids.items() if key != "assignee"
+    }
+    assert set(options.json()[0]) == {"id", "name", "employee_code"}
+
+    path = "/api/v1/tasks"
+    payload = {"title": "Review rollout", "assigned_to_ids": [str(ids["lead"]), str(ids["admin"])], "is_hidden": True}
+    assert client.post(path, json={**payload, "title": "a" * 251}).status_code == 422
+    assert client.post(path, json={**payload, "assigned_to_ids": [str(ids["assignee"])]}).status_code == 422
+    created = client.post(path, json=payload)
+    assert created.status_code == 200, created.text
+    task = created.json()
+    assert task["assigned_by_id"] == str(ids["creator"])
+    assert task["assigned_to_ids"] == payload["assigned_to_ids"]
+    assert client.patch(f"{path}/{task['id']}", json={"title": "Changed"}).status_code == 403
+
+    current["principal"] = Principal(ids["outsider"], {"Employee"}, set(), set())
+    assert client.get(f"{path}/{task['id']}").status_code == 404
+    with Session(engine) as db:
+        notifications = db.scalars(select(NotificationRecord).where(NotificationRecord.event_type == "task_assigned")).all()
+        assert {notification.user_id for notification in notifications} == {ids["lead"], ids["admin"]}
+
+
+def test_task_reassignment_shares_the_creation_limit(workspace):
+    client, _, ids, engine = workspace
+    creator = str(ids["creator"])
+    path = "/api/v1/tasks"
+    created = client.post(path, json={"title": "Review rollout", "assigned_to_id": creator})
+    assert created.status_code == 200, created.text
+    task_path = f"{path}/{created.json()['id']}"
+    reassigned = client.patch(task_path, json={"assigned_to_ids": [creator, str(ids["lead"])]})
+    assert reassigned.status_code == 200, reassigned.text
+    with Session(engine) as db:
+        assert db.scalar(select(func.count(AuditLog.id)).where(AuditLog.action == "task_reassigned")) == 1
+        db.add_all(AuditLog(actor_id=ids["creator"], action="task_created", record_type="task") for _ in range(18))
+        db.commit()
+    assert client.patch(task_path, json={"assigned_to_ids": [creator, str(ids["admin"])]}).status_code == 429
+    assert client.post(path, json={"title": "Another task", "assigned_to_id": creator}).status_code == 429
+    assert client.patch(task_path, json={"title": "Updated rollout"}).status_code == 200
 
 
 def test_task_comment_status_and_completion_notify_assigner_once(workspace):

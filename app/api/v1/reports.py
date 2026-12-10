@@ -7,7 +7,7 @@ from uuid import UUID
 from zoneinfo import ZoneInfo
 
 from fastapi import APIRouter, Depends, HTTPException, Query
-from sqlalchemy import Date, and_, cast, func, select
+from sqlalchemy import Date, and_, cast, func, or_, select
 from sqlalchemy.orm import Session
 
 from app.api.dependencies import Principal, require_lead_or_admin
@@ -16,12 +16,14 @@ from app.db.session import get_db
 from app.models import (
     AttendanceDailySummary,
     AttendanceEntry,
+    AttendanceExclusion,
     LeaveRequest,
     Profile,
     Role,
     TaskRecord,
     UserRole,
 )
+from app.services.attendance_exclusions import attendance_eligible_profile, attendance_exclusion_matches_profile
 
 router = APIRouter(prefix="/reports", tags=["reports"])
 NORMAL_HOURS = Decimal("9.00")
@@ -150,7 +152,21 @@ def _attendance_report(
         select(func.count(func.distinct(Profile.id))).where(_employee_scope(user))
     ) or 0
     lower, upper = _utc_bounds(start, end, tz)
-    leave_by_date = _full_day_approved_leave_by_date(db, user, start, end, lower, upper, tz)
+    ineligible_by_date = _full_day_approved_leave_by_date(db, user, start, end, lower, upper, tz)
+    for profile_id, starts_on, ends_on in db.execute(
+        select(Profile.id, AttendanceExclusion.starts_on, AttendanceExclusion.ends_on)
+        .join(AttendanceExclusion, attendance_exclusion_matches_profile())
+        .where(
+            _employee_scope(user),
+            AttendanceExclusion.starts_on <= end,
+            or_(AttendanceExclusion.ends_on.is_(None), AttendanceExclusion.ends_on > start),
+        )
+    ):
+        day = max(start, starts_on)
+        end_exclusive = min(end + timedelta(days=1), ends_on) if ends_on else end + timedelta(days=1)
+        while day < end_exclusive:
+            ineligible_by_date[day].add(profile_id)
+            day += timedelta(days=1)
 
     entries = db.execute(
         select(
@@ -171,11 +187,12 @@ def _attendance_report(
             _employee_scope(user),
             AttendanceEntry.date >= start,
             AttendanceEntry.date <= end,
+            attendance_eligible_profile(AttendanceEntry.date),
         )
     ).all()
 
     for entry_date, employee_id, exit_time, working_hours, summary_short in entries:
-        if entry_date.weekday() >= 5 or employee_id in leave_by_date.get(entry_date, set()):
+        if entry_date.weekday() >= 5 or employee_id in ineligible_by_date.get(entry_date, set()):
             continue
         day = daily[entry_date]
         hours = working_hours if working_hours is not None else Decimal("0.00")
@@ -195,7 +212,7 @@ def _attendance_report(
         provisional = day_date == today
         values["attendance_provisional"] = provisional
         if day_date.weekday() < 5 and not provisional:
-            values["attendance_eligible"] = max(active_count - len(leave_by_date.get(day_date, set())), 0)
+            values["attendance_eligible"] = max(active_count - len(ineligible_by_date.get(day_date, set())), 0)
         values["attendance_present"] = 0 if provisional else values["clocked_in"] + values["completed"]
         eligible_days += values["attendance_eligible"]
         present_days += values["attendance_present"]

@@ -8,7 +8,7 @@ from uuid import UUID
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
-from app.schemas.tasks import Task, TaskCreateRequest, TaskUpdateRequest, TaskStatusChangeRequest, TaskCommentRequest, TaskStatus
+from app.schemas.tasks import Task, TaskAssigneeOption, TaskCreateRequest, TaskUpdateRequest, TaskStatusChangeRequest, TaskCommentRequest, TaskStatus
 from app.api.v1.leave import router as leave_router
 from app.api.v1.access import router as access_router
 from app.api.v1.auth import router as auth_router
@@ -27,6 +27,7 @@ from app.services.tasks import (
     create_task_from_action_point,
     create_workspace_task,
     get_workspace_task,
+    list_task_assignees,
     list_workspace_tasks,
     update_workspace_task,
     update_workspace_task_status,
@@ -178,10 +179,18 @@ def tasks_summary(
 def create_task(
     req: TaskCreateRequest,
     request: Request,
-    principal: Principal = Depends(require_lead_or_admin),
+    principal: Principal = Depends(get_principal),
     db: Session = Depends(get_db),
 ):
     return create_workspace_task(db, req, principal, request)
+
+
+@app.get("/api/v1/tasks/assignees", response_model=list[TaskAssigneeOption])
+def get_task_assignees(
+    principal: Principal = Depends(get_principal),
+    db: Session = Depends(get_db),
+):
+    return list_task_assignees(db)
 
 
 @app.post("/api/v1/tasks/from-action-point/{action_point_id}", response_model=Task)

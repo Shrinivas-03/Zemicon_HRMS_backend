@@ -18,6 +18,7 @@ from app.core.config import get_settings
 from app.core.security import hash_password, token_digest
 from app.db.session import get_db
 from app.models import AuditLog, Invitation, Profile, Role, Team, TeamMembership, UserAccount, UserRole
+from app.services.attendance_exclusions import is_attendance_enabled
 from app.services.email import send_invitation_email
 
 router = APIRouter(tags=['access management'])
@@ -233,6 +234,7 @@ def current_user(user: Principal = Depends(get_principal), db: Session = Depends
         'roles': sorted(role.casefold() for role in user.roles),
         'team_memberships': [],
         'is_active': profile.is_active, 'permissions': sorted(permissions),
+        'attendance_enabled': is_attendance_enabled(db, profile.id),
     }
 
 
