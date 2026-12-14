@@ -23,7 +23,7 @@ class Settings(BaseSettings):
     notification_redis_url: str = Field(default='', repr=False)
     notification_redis_prefix: str = 'zemicon'
     notification_channel_overrides: str = '{}'
-    notification_realtime_enabled: bool = False
+    notification_realtime_enabled: bool = True
     notification_realtime_url: str = ''
     notification_realtime_public_key: str = ''
     notification_realtime_signing_secret: str = Field(default='', repr=False)

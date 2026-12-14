@@ -17,6 +17,7 @@ from app.models import NotificationRecord
 from app.services.notification_cache import (
     get_notification_cache, notification_snapshot_key, read_snapshot, write_snapshot,
 )
+from app.services.notification_realtime import realtime_base_url, realtime_is_configured
 from app.services.notification_policy import PUSH_CATEGORIES
 from app.services.notification_push import PushSubscriptionInput
 
@@ -138,12 +139,10 @@ def delivery_config(user: Principal = Depends(get_principal)):
     """Issue a scoped credential; never expose the workspace session or signing keys."""
     settings = get_settings()
     realtime = None
-    if settings.notification_realtime_enabled and all((
-            settings.notification_realtime_url, settings.notification_realtime_public_key,
-            settings.notification_realtime_signing_secret)):
+    if realtime_is_configured():
         now = datetime.now(timezone.utc)
         realtime = {
-            'url': settings.notification_realtime_url,
+            'url': realtime_base_url(),
             'key': settings.notification_realtime_public_key,
             'topic': f'workspace-notifications:{user.id}',
             'token': jwt.encode({

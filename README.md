@@ -51,12 +51,13 @@ New sign-ins last 30 minutes by default. Set `AUTH_SESSION_MINUTES=720` in the b
 - `/api/v1/users` manages profiles, roles, and local account activation. Deactivation revokes existing tokens.
 - `/api/v1/leave` provides leave policies, requests, summaries, and lead decisions. Leave access uses the same local bearer token and database-backed roles.
 - `/api/v1/notifications` provides a per-user notification feed and read-state controls. Approved leave decisions notify active workspace users without including leave reasons or other sensitive details.
+- Workspace notifications can use private Supabase Realtime Broadcast even when `DATABASE_URL` points to local PostgreSQL. Set the Realtime credentials in the backend environment; PostgreSQL remains the notification source of truth.
 - `/api/v1/meetings` provides MoM list, detail, draft, publish, archive, and private attachment operations. Hidden MoMs are filtered in database queries according to creator, attendee, Lead, and Admin access.
 - `/api/v1/dashboard/summary` returns role-scoped employee, team, leave, task, and meeting counts for the dashboards.
 - `/api/v1/tasks/from-action-point/{action_point_id}` creates and links a task transactionally; it uses the shared task creation service and assignment notification flow.
 - Any active workspace member can create tasks for other active members through `POST /api/v1/tasks`. `GET /api/v1/tasks/assignees` provides names and employee codes for the picker. Creating tasks and reassigning them to new recipients share a limit of 20 actions per account per hour.
 
-Supabase may still be configured for the existing database or task data adapter, but Supabase Auth keys are not needed for application authentication. Do not expose any Supabase secret key to the frontend.
+Supabase Auth is not used for application authentication. `SUPABASE_URL` and the backend-only `SUPABASE_SECRET_KEY` can remain configured for Storage and server-side Realtime publishing. Do not expose any Supabase secret key to the frontend.
 
 Leave request endpoints include `GET /policies`, `PATCH /policies/{leave_type}`, `POST /requests`, `GET /requests`, `GET /requests/{id}`, `PATCH /requests/{id}/decision`, and `GET /summary` under `/api/v1/leave`. Only Admins can change the minimum advance notice. The API records policy changes in the audit log and checks the current rule when each request is submitted. Notice values are expressed in whole hours in the Settings page and as minutes in the API. Remaining leave balances are not calculated because entitlement accounting has not been implemented.
 

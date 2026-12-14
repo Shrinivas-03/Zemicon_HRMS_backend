@@ -1,4 +1,5 @@
 import asyncio
+import logging
 from contextlib import asynccontextmanager
 from fastapi import FastAPI, HTTPException, Depends, Request
 from fastapi.middleware.cors import CORSMiddleware
@@ -38,6 +39,10 @@ from app.services.scheduler import (
     process_task_reminders,
     task_reminder_scheduler_loop,
 )
+from app.services.notification_realtime import (
+    notification_realtime_scheduler_loop,
+    realtime_is_configured,
+)
 from app.models import AuditLog, Profile, Role, UserRole
 
 
@@ -46,11 +51,25 @@ async def lifespan(app: FastAPI):
     # Task and daily-update reminders run here; attendance finalization runs in Celery Beat.
     reminder_task = asyncio.create_task(task_reminder_scheduler_loop())
     daily_update_reminder_task = asyncio.create_task(daily_update_reminder_scheduler_loop())
+    realtime_task = None
+    if get_settings().notification_realtime_enabled:
+        if realtime_is_configured():
+            realtime_task = asyncio.create_task(notification_realtime_scheduler_loop())
+        else:
+            logging.getLogger(__name__).warning(
+                'Supabase Realtime is enabled but its server and JWT settings are incomplete'
+            )
     yield
     reminder_task.cancel()
     daily_update_reminder_task.cancel()
+    if realtime_task:
+        realtime_task.cancel()
     try:
-        await asyncio.gather(reminder_task, daily_update_reminder_task, return_exceptions=True)
+        await asyncio.gather(
+            reminder_task, daily_update_reminder_task,
+            *([realtime_task] if realtime_task else []),
+            return_exceptions=True,
+        )
     except asyncio.CancelledError:
         pass
 
