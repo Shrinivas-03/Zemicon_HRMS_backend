@@ -18,6 +18,7 @@ from app.api.v1.dashboard import router as dashboard_router
 from app.api.v1.attendance import router as attendance_router
 from app.api.v1.reports import router as reports_router
 from app.api.v1.daily_updates import router as daily_updates_router
+from app.api.v1.community import router as community_router
 from app.api.dependencies import Principal, get_principal, require_admin, require_lead_or_admin
 from app.core.config import get_settings
 from app.db.session import get_db
@@ -75,6 +76,7 @@ app.include_router(dashboard_router, prefix="/api/v1")
 app.include_router(attendance_router, prefix="/api/v1")
 app.include_router(reports_router, prefix="/api/v1")
 app.include_router(daily_updates_router, prefix="/api/v1")
+app.include_router(community_router, prefix="/api/v1")
 
 
 @app.post("/api/v1/tasks/trigger-reminders")

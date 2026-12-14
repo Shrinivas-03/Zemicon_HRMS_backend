@@ -409,6 +409,61 @@ class NotificationRecord(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
 
 
+class CommunityPost(Base):
+    __tablename__ = 'community_posts'
+    __table_args__ = (
+        CheckConstraint(
+            "category IN ('general', 'questions', 'announcements', 'ideas', 'culture', 'recognition')",
+            name='ck_community_posts_category',
+        ),
+        CheckConstraint(
+            "post_type IN ('question', 'discussion', 'announcement')",
+            name='ck_community_posts_type',
+        ),
+        Index('ix_community_posts_activity', 'last_activity_at'),
+        Index('ix_community_posts_category_activity', 'category', 'last_activity_at'),
+    )
+
+    id: Mapped[UUID] = mapped_column(primary_key=True, default=uuid4)
+    author_id: Mapped[UUID | None] = mapped_column(ForeignKey('profiles.id', ondelete='SET NULL'))
+    title: Mapped[str] = mapped_column(String(240), nullable=False)
+    body: Mapped[str] = mapped_column(Text, nullable=False)
+    category: Mapped[str] = mapped_column(String(40), nullable=False, index=True)
+    post_type: Mapped[str] = mapped_column(String(20), nullable=False, default='discussion', server_default='discussion')
+    tags: Mapped[list[str]] = mapped_column(JSON, nullable=False, default=list, server_default=text("'[]'"))
+    is_pinned: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False, server_default='false')
+    solution_reply_id: Mapped[UUID | None] = mapped_column(
+        ForeignKey('community_replies.id', ondelete='SET NULL'), nullable=True,
+    )
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, server_default=func.now())
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, server_default=func.now(), onupdate=func.now())
+    last_activity_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, server_default=func.now())
+
+
+class CommunityReply(Base):
+    __tablename__ = 'community_replies'
+    __table_args__ = (Index('ix_community_replies_post_created', 'post_id', 'created_at'),)
+
+    id: Mapped[UUID] = mapped_column(primary_key=True, default=uuid4)
+    post_id: Mapped[UUID] = mapped_column(ForeignKey('community_posts.id', ondelete='CASCADE'), nullable=False)
+    author_id: Mapped[UUID | None] = mapped_column(ForeignKey('profiles.id', ondelete='SET NULL'))
+    body: Mapped[str] = mapped_column(Text, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, server_default=func.now())
+
+
+class CommunityPostReaction(Base):
+    __tablename__ = 'community_post_reactions'
+    __table_args__ = (
+        UniqueConstraint('post_id', 'user_id', name='uq_community_post_reactions_post_user'),
+        Index('ix_community_post_reactions_post', 'post_id'),
+    )
+
+    id: Mapped[UUID] = mapped_column(primary_key=True, default=uuid4)
+    post_id: Mapped[UUID] = mapped_column(ForeignKey('community_posts.id', ondelete='CASCADE'), nullable=False)
+    user_id: Mapped[UUID] = mapped_column(ForeignKey('profiles.id', ondelete='CASCADE'), nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, server_default=func.now())
+
+
 class AttendanceExclusion(Base):
     __tablename__ = 'attendance_exclusions'
     __table_args__ = (

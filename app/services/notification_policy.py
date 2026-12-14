@@ -47,5 +47,5 @@ def push_category(event: str) -> str:
     return next((category for prefix, category in (
         ("task_", "tasks"), ("leave_", "leave"), ("wfh_", "leave"),
         ("attendance_", "attendance"), ("mom_", "meetings"), ("meeting_", "meetings"),
-        ("announcement_", "announcements"),
+        ("community_announcement", "announcements"), ("announcement_", "announcements"),
     ) if event.startswith(prefix)), "workspace")
