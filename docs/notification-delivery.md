@@ -27,6 +27,14 @@ Celery Beat schedules a drain every ten seconds. The worker expands outbox entri
 
 The same Celery Beat instance schedules daily attendance finalization at **00:00 Asia/Kolkata**. It finalizes the prior IST calendar date, then calculates daily summaries and short-hours alerts using the existing attendance service. The task retries transient failures and takes a PostgreSQL advisory transaction lock to avoid simultaneous duplicate runs. Keep one Beat instance active, with at least one worker consuming the `notifications` queue. The API no longer runs a separate attendance finalization timer.
 
+## Redis cache for the notification bell
+
+Apply Alembic revision `020_notification_cache`, then set `NOTIFICATION_REDIS_URL` in the FastAPI environment and restart the API to cache the bell’s first page and unread count. Leave the URL blank to use PostgreSQL for every read. Set a distinct `NOTIFICATION_REDIS_PREFIX` per deployment if multiple environments share Redis.
+
+For Redis on the same host, use a private loopback listener and a URL such as `redis://127.0.0.1:6379/0`. For a separate host, use a private Redis endpoint with authentication and TLS (`rediss://`). Keep the URL in the server environment. Cached entries contain notification previews and should be accessible only to the API. [Redis security guide](https://redis.io/docs/latest/management/security/)
+
+PostgreSQL remains the source of truth. Its per-user revision makes the next read pick up new notifications and read-state changes after commit. Cached snapshots expire after at most 30 seconds, and the API reads PostgreSQL if Redis is unavailable. Supabase Realtime still signals changes to the browser, and RabbitMQ still handles Celery jobs.
+
 ## EC2 rollout
 
 1. Configure a staging Supabase project first. Check that `realtime.messages` and `realtime.send(jsonb,text,text,boolean)` exist. Run migrations through the Supabase PostgreSQL migration owner (`postgres` on hosted projects) with the documented ability to create policies on `realtime.messages`. Verify the `workspace_notification_receive` and `workspace_notification_topic_guard` policies and the `signal_workspace_notification` trigger. Stock PostgreSQL without the Supabase Realtime schema runs with API refresh.

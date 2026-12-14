@@ -17,6 +17,8 @@ class Settings(BaseSettings):
     resend_api_key: str = Field(default='', repr=False)
     resend_from_email: str = 'nexus@zemicon.in'
     notification_broker_url: str = Field(default='', repr=False)
+    notification_redis_url: str = Field(default='', repr=False)
+    notification_redis_prefix: str = 'zemicon'
     notification_channel_overrides: str = '{}'
     notification_realtime_enabled: bool = False
     notification_realtime_url: str = ''

@@ -18,6 +18,7 @@ dependencies = [
     "sqlalchemy>=2,<3",
     "supabase>=2,<3",
     "argon2-cffi>=25.1.0",
+    "redis>=6,<9",
 ]
 
 [tool.setuptools.packages.find]

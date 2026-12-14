@@ -6,6 +6,7 @@ import jwt
 from pydantic import BaseModel, ConfigDict, Field, StrictBool, field_validator
 
 from fastapi import APIRouter, Depends, HTTPException, Query
+from redis import RedisError
 from sqlalchemy import delete, func, select, text, update
 from sqlalchemy.orm import Session
 
@@ -13,6 +14,9 @@ from app.api.dependencies import Principal, get_principal
 from app.core.config import get_settings
 from app.db.session import get_db
 from app.models import NotificationRecord
+from app.services.notification_cache import (
+    get_notification_cache, notification_snapshot_key, read_snapshot, write_snapshot,
+)
 from app.services.notification_policy import PUSH_CATEGORIES
 from app.services.notification_push import PushSubscriptionInput
 
@@ -32,32 +36,48 @@ def list_notifications(
     user: Principal = Depends(get_principal),
     db: Session = Depends(get_db),
 ):
+    cache = get_notification_cache() if limit == 50 and offset == 0 else None
+    key = None
+    if cache is not None and db.get_bind().dialect.name == 'postgresql':
+        key = notification_snapshot_key(db, user.id)
+        try:
+            cached = read_snapshot(cache, key)
+        except RedisError:
+            cache = None
+            key = None
+        else:
+            if cached is not None:
+                return cached
+
     cutoff = _notification_cutoff()
-    db.execute(
+    deleted = db.execute(
         delete(NotificationRecord).where(
             NotificationRecord.user_id == user.id,
             NotificationRecord.created_at < cutoff,
         )
     )
     db.commit()
+    if key is not None and deleted.rowcount:
+        # Cleanup changes the revision too. Read the new key before filling it.
+        key = notification_snapshot_key(db, user.id)
 
     active_filter = (
         NotificationRecord.user_id == user.id,
         NotificationRecord.created_at >= cutoff,
     )
     query = select(NotificationRecord).where(*active_filter)
-    unread_count = db.scalar(
-        select(func.count()).select_from(NotificationRecord).where(
-            *active_filter,
-            NotificationRecord.is_read.is_(False),
-        )
-    ) or 0
+    unread_count, oldest = db.execute(
+        select(
+            func.count().filter(NotificationRecord.is_read.is_(False)),
+            func.min(NotificationRecord.created_at),
+        ).where(*active_filter)
+    ).one()
     rows = db.scalars(
         query.order_by(NotificationRecord.created_at.desc(), NotificationRecord.id.desc())
         .offset(offset)
         .limit(limit)
     ).all()
-    return {
+    page = {
         'items': [
             {
                 'id': str(item.id),
@@ -74,6 +94,10 @@ def list_notifications(
         'limit': limit,
         'offset': offset,
     }
+    if cache is not None and key is not None:
+        retention_end = oldest + timedelta(days=NOTIFICATION_TTL_DAYS) if oldest is not None else None
+        write_snapshot(cache, key, page, retention_end)
+    return page
 
 
 @router.patch('/{notification_id}/read')
