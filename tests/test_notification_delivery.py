@@ -267,17 +267,60 @@ def test_outbox_delivery_and_reminders(postgres, monkeypatch, vapid_pair):
         assert db.scalar(text("SELECT id FROM push_subscriptions WHERE id = :id"), {"id": device_id}) is None
 
 
-def test_essential_resend_payloads_keep_invitation_and_recovery_links(monkeypatch):
+@pytest.mark.parametrize(("port", "transport"), [(465, "ssl"), (587, "starttls")])
+def test_essential_email_uses_zoho_smtp_and_keeps_invitation_and_recovery_links(
+    monkeypatch, port, transport,
+):
     from app.services import email
-    import httpx
+    from types import SimpleNamespace
 
     letters = []
-    monkeypatch.setattr(email.get_settings(), "resend_api_key", "test-only")
-    def post(url, **kwargs):
-        assert url == email.RESEND_EMAILS_ENDPOINT
-        letters.append(kwargs)
-        return httpx.Response(200)
-    monkeypatch.setattr(email.httpx, "post", post)
+    sessions = []
+
+    class FakeSMTP:
+        def __init__(self, host, smtp_port, **kwargs):
+            self.host = host
+            self.port = smtp_port
+            self.options = kwargs
+            self.logins = []
+            self.tls_calls = 0
+            sessions.append(self)
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            return False
+
+        def ehlo(self):
+            return 250, b"ok"
+
+        def starttls(self, *, context):
+            assert context is not None
+            self.tls_calls += 1
+            return 220, b"ready"
+
+        def login(self, username, password):
+            self.logins.append((username, password))
+            return 235, b"authenticated"
+
+        def send_message(self, message, *, from_addr, to_addrs):
+            letters.append((message, from_addr, to_addrs))
+            return {}
+
+    settings = SimpleNamespace(
+        zoho_smtp_host="smtppro.zoho.com",
+        zoho_smtp_port=port,
+        zoho_smtp_username="nexus@zemicon.in",
+        zoho_smtp_password="test-app-password",
+        zoho_from_email="nexus@zemicon.in",
+    )
+    monkeypatch.setattr(email, "get_settings", lambda: settings)
+    if transport == "ssl":
+        monkeypatch.setattr(email.smtplib, "SMTP_SSL", FakeSMTP)
+    else:
+        monkeypatch.setattr(email.smtplib, "SMTP", FakeSMTP)
+
     email.send_invitation_email(
         recipient="e@example.com", full_name="Employee", role="employee", team_name=None,
         expires_at="2026-12-10", accept_url="https://workspace.example/accept-invite?token=example",
@@ -286,9 +329,26 @@ def test_essential_resend_payloads_keep_invitation_and_recovery_links(monkeypatc
         recipient="e@example.com", full_name="Employee",
         reset_url="https://workspace.example/reset-password?token=example", expires_minutes=30,
     )
-    assert "/accept-invite?token=example" in letters[0]["json"]["text"]
-    assert "/reset-password?token=example" in letters[1]["json"]["text"]
-    assert all(letter["json"]["to"] == ["e@example.com"] for letter in letters)
+    email._send_email(
+        "e@example.com", "Task assigned", "Please open the task.", "<p>Open the task.</p>",
+        idempotency_key="notification/example-id",
+    )
+    email._send_email(
+        "e@example.com", "Task assigned", "Please open the task.", "<p>Open the task.</p>",
+        idempotency_key="notification/example-id",
+    )
+
+    invite_message, reset_message = letters[0][0], letters[1][0]
+    assert "/accept-invite?token=example" in invite_message.get_body(preferencelist=("plain",)).get_content()
+    assert "/reset-password?token=example" in reset_message.get_body(preferencelist=("plain",)).get_content()
+    assert all(to_addrs == ["e@example.com"] for _, _, to_addrs in letters)
+    assert all(from_addr == "nexus@zemicon.in" for _, from_addr, _ in letters)
+    assert sessions[0].host == "smtppro.zoho.com"
+    assert all(session.port == port for session in sessions)
+    assert all(session.logins == [("nexus@zemicon.in", "test-app-password")] for session in sessions)
+    if transport == "starttls":
+        assert all(session.tls_calls == 1 for session in sessions)
+    assert letters[2][0]["Message-ID"] == letters[3][0]["Message-ID"]
 
 
 

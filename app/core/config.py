@@ -14,8 +14,11 @@ class Settings(BaseSettings):
     attendance_office_longitude: float = 76.8284722
     attendance_geofence_radius_meters: int = 200
     attendance_max_location_accuracy_meters: int = 100
-    resend_api_key: str = Field(default='', repr=False)
-    resend_from_email: str = 'nexus@zemicon.in'
+    zoho_smtp_host: str = 'smtppro.zoho.com'
+    zoho_smtp_port: int = Field(default=465, ge=1, le=65535)
+    zoho_smtp_username: str = 'nexus@zemicon.in'
+    zoho_smtp_password: str = Field(default='', repr=False)
+    zoho_from_email: str = 'nexus@zemicon.in'
     notification_broker_url: str = Field(default='', repr=False)
     notification_redis_url: str = Field(default='', repr=False)
     notification_redis_prefix: str = 'zemicon'

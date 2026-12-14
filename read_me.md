@@ -70,7 +70,7 @@ Completion	Mandatory completion note and result when the assignee changes status
 5.2 Status, views and notifications
 •	Use the statuses New, In Progress, Blocked and Done. A task marked Done must include what was completed and the resulting outcome.
 •	Users can view New tasks, Open tasks, Due Soon tasks, Overdue tasks and Completed tasks.
-•	When a task is assigned, the assignee receives an email through Resend and an in-system notification.
+•	When a task is assigned, the assignee receives an email through Zoho Mail SMTP and an in-system notification.
 •	When a task approaches its deadline, the assignee receives an email and dashboard notification. The reminder interval is configurable by Admins.
 5.3 Task visibility
 Tasks are visible to all users by default. The task form includes a Hide Task checkbox. When selected, the task is visible only to the task creator, assignee, Leads and Admins. This restriction applies consistently to task lists, search, task details, linked attachments and notifications.
@@ -109,7 +109,7 @@ Web application	Next.js with TypeScript on Vercel	Responsive user interface, das
 API	FastAPI on Render	Business rules, authorization, reporting, notifications and integration endpoints.
 Database	Supabase PostgreSQL with SQLAlchemy and Alembic	Transactional application data, query layer and versioned schema migrations.
 Authentication	Supabase Auth	Sign-in, identity tokens and session handling. FastAPI enforces application roles and permissions.
-Email	Resend	Invitation emails, task assignment messages and task deadline reminders.
+Email	Zoho Mail SMTP	Invitation emails, task assignment messages and task deadline reminders.
 Files	Supabase Storage	Authorized uploads and protected access to MoM attachments and other allowed files.
 Hosting	Vercel, Render and Supabase	Managed hosting for frontend, API and data services.
 
@@ -120,7 +120,7 @@ Celery Beat schedules notification delivery every ten seconds and attendance fin
 Component	Initial approach without Redis
 Scheduled execution	Celery Beat finalizes attendance daily at 00:00 Asia/Kolkata; task and daily-update reminders remain in API scheduler loops.
 Data and idempotency	Record each job run and its result in PostgreSQL. Use unique event keys so retries cannot create duplicate notifications or emails.
-Email delivery	FastAPI invokes Resend after creating the notification record. Store delivery outcome and failure details for retry or review.
+Email delivery	FastAPI sends through authenticated Zoho Mail SMTP after creating the notification record. Store delivery outcome and failure details for retry or review.
 Operational scale	This is suitable for the present workforce of about 25 employees and the limited number of daily and hourly jobs.
 
 9.2 Celery deployment

@@ -1,50 +1,65 @@
 from __future__ import annotations
 
-from email.utils import formataddr
+from contextlib import contextmanager
+from email.message import EmailMessage
+from email.utils import formataddr, parseaddr
+import hashlib
 from html import escape
-
-import httpx
+import smtplib
+import ssl
 
 from app.core.config import get_settings
 
-RESEND_EMAILS_ENDPOINT = 'https://api.resend.com/emails'
+@contextmanager
+def _zoho_smtp_connection(host: str, port: int):
+    context = ssl.create_default_context()
+    try:
+        if port == 465:
+            with smtplib.SMTP_SSL(host, port, timeout=20, context=context) as smtp:
+                yield smtp
+        elif port == 587:
+            with smtplib.SMTP(host, port, timeout=20) as smtp:
+                smtp.ehlo()
+                smtp.starttls(context=context)
+                smtp.ehlo()
+                yield smtp
+        else:
+            raise RuntimeError('ZOHO_SMTP_PORT must be 465 (SSL) or 587 (STARTTLS)')
+    except (OSError, smtplib.SMTPException) as exc:
+        raise RuntimeError('Zoho Mail SMTP delivery failed') from exc
 
 
 def _send_email(recipient: str, subject: str, text_body: str, html_body: str, *, idempotency_key: str | None = None) -> None:
     settings = get_settings()
-    if not settings.resend_api_key:
-        raise RuntimeError('RESEND_API_KEY is not configured')
-    sender = settings.resend_from_email.strip()
-    if '<' not in sender and '>' not in sender:
-        sender = formataddr(('Zemicon Workspace', sender))
+    host = settings.zoho_smtp_host.strip()
+    username = settings.zoho_smtp_username.strip()
+    password = settings.zoho_smtp_password
+    configured_sender = settings.zoho_from_email.strip()
+    sender_name, sender_email = parseaddr(configured_sender)
 
-    try:
-        response = httpx.post(
-            RESEND_EMAILS_ENDPOINT,
-            headers={
-                'Authorization': f'Bearer {settings.resend_api_key}',
-                'Content-Type': 'application/json',
-                **({'Idempotency-Key': idempotency_key} if idempotency_key else {}),
-            },
-            json={
-                'from': sender,
-                'to': [recipient],
-                'subject': subject,
-                'text': text_body,
-                'html': html_body,
-            },
-            timeout=20,
-        )
-    except httpx.HTTPError as exc:
-        raise RuntimeError('Could not connect to Resend') from exc
+    if not host:
+        raise RuntimeError('ZOHO_SMTP_HOST is not configured')
+    if not username or not password:
+        raise RuntimeError('ZOHO_SMTP_USERNAME and ZOHO_SMTP_PASSWORD are required')
+    if not sender_email or '@' not in sender_email:
+        raise RuntimeError('ZOHO_FROM_EMAIL must be a valid mailbox address')
 
-    if response.is_error:
-        try:
-            details = response.json()
-            reason = details.get('message') or details.get('name') or 'request rejected'
-        except (ValueError, AttributeError):
-            reason = 'request rejected'
-        raise RuntimeError(f'Resend rejected the email ({response.status_code}): {reason}')
+    message = EmailMessage()
+    message['From'] = formataddr((sender_name or 'Zemicon Workspace', sender_email))
+    message['To'] = recipient
+    message['Subject'] = subject
+    if idempotency_key:
+        stable_id = hashlib.sha256(idempotency_key.encode('utf-8')).hexdigest()
+        sender_domain = sender_email.rsplit('@', 1)[-1]
+        message['Message-ID'] = f'<{stable_id}@{sender_domain}>'
+    message.set_content(text_body)
+    message.add_alternative(html_body, subtype='html')
+
+    with _zoho_smtp_connection(host, settings.zoho_smtp_port) as smtp:
+        smtp.login(username, password)
+        refused = smtp.send_message(message, from_addr=sender_email, to_addrs=[recipient])
+        if refused:
+            raise RuntimeError('Zoho Mail SMTP refused one or more recipients')
 
 
 def send_invitation_email(*, recipient: str, full_name: str, role: str, team_name: str | None,

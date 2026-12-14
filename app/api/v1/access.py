@@ -121,7 +121,7 @@ def _send_invitation(invite: Invitation, team: Team | None, raw_token: str) -> N
         detail = (
             f'The invitation could not be emailed: {exc}'
             if isinstance(exc, RuntimeError)
-            else 'The invitation could not be emailed. Check the Resend API key and verified sender domain, then resend it.'
+            else 'The invitation could not be emailed. Check the Zoho Mail SMTP host, port, credentials, and sender mailbox, then resend it.'
         )
         raise HTTPException(502, detail) from exc
 
@@ -298,7 +298,7 @@ def create_invitation(data: InviteCreate, request: Request, actor: Principal = D
         db.commit()
         raise
     _audit(db, actor.id, 'invitation_email_sent', 'invitation', str(invite.id),
-           {'provider': 'workspace_smtp'}, request)
+           {'provider': 'zoho_mail_smtp'}, request)
     db.commit()
     db.refresh(invite)
     inviter = db.get(Profile, invite.invited_by)
@@ -432,7 +432,7 @@ def resend_invitation(invitation_id: UUID, request: Request, actor: Principal = 
         db.commit()
         raise
     _audit(db, actor.id, 'invitation_email_sent', 'invitation', str(invite.id),
-           {'provider': 'workspace_smtp', 'resent': True}, request)
+           {'provider': 'zoho_mail_smtp', 'resent': True}, request)
     _audit(db, actor.id, 'invitation_resent', 'invitation', str(invite.id),
            {'reissued_from': str(previous_invite.id)} if was_expired else None, request)
     db.commit()

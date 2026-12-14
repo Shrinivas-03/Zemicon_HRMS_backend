@@ -10,13 +10,13 @@ FastAPI backend for the Zemicon Workspace employee management system. Local acco
 
 ## Setup
 
-Copy `.env.example` to `.env`, then configure `DATABASE_URL`, `AUTH_SECRET_KEY`, `RESEND_API_KEY`, `RESEND_FROM_EMAIL`, `FRONTEND_ORIGIN`, `SUPABASE_URL`, and the backend-only `SUPABASE_SECRET_KEY`. Authentication uses the local `users` table and signed workspace tokens; Supabase Auth is not used. Generate a strong signing secret with:
+Copy `.env.example` to `.env`, then configure `DATABASE_URL`, `AUTH_SECRET_KEY`, `ZOHO_SMTP_HOST`, `ZOHO_SMTP_PORT`, `ZOHO_SMTP_USERNAME`, `ZOHO_SMTP_PASSWORD`, `ZOHO_FROM_EMAIL`, `FRONTEND_ORIGIN`, `SUPABASE_URL`, and the backend-only `SUPABASE_SECRET_KEY`. Authentication uses the local `users` table and signed workspace tokens; Supabase Auth is not used. Generate a strong signing secret with:
 
 ```bash
 python -c 'import secrets; print(secrets.token_urlsafe(48))'
 ```
 
-Keep the signing secret and Resend API key only in the backend environment. Use the same `DATABASE_URL` for application access and Alembic migrations. Add and verify `zemicon.in` in Resend, publish the SPF/DKIM records Resend provides, and use `nexus@zemicon.in` as the sender. Messages are delivered by Resend; the Zoho mailbox is the sender identity, not the outbound SMTP relay. Install dependencies:
+Keep the signing secret and Zoho SMTP password only in the backend environment. Use the same `DATABASE_URL` for application access and Alembic migrations. Outbound email is sent directly through authenticated Zoho Mail SMTP. The default for a paid domain mailbox is `smtppro.zoho.com` on port 465 with SSL; port 587 with STARTTLS is also supported. Zoho's account configuration page is authoritative for the correct host for your data center. The authenticated username and `ZOHO_FROM_EMAIL` must be the mailbox address or one of its configured aliases. Use an app-specific password when two-factor authentication requires it. See [Zoho's SMTP configuration guide](https://www.zoho.com/mail/help/zoho-smtp.html). Install dependencies:
 
 ```bash
 uv sync
@@ -47,7 +47,7 @@ New sign-ins last 30 minutes by default. Set `AUTH_SESSION_MINUTES=720` in the b
 - `POST /api/v1/auth/password-reset` requests an email reset link; responses do not reveal whether an account exists.
 - `POST /api/v1/auth/password-reset/complete` consumes a one-time link and updates the hash.
 - `/api/v1/auth/me` returns the active profile, assigned roles, team memberships, and permissions.
-- Admin invitation create/list/resend/revoke routes send one-time links through the Resend API. Invitation tokens are stored only as SHA-256 digests and are consumed on acceptance.
+- Admin invitation create/list/resend/revoke routes send one-time links through Zoho Mail SMTP. Invitation tokens are stored only as SHA-256 digests and are consumed on acceptance.
 - `/api/v1/users` manages profiles, roles, and local account activation. Deactivation revokes existing tokens.
 - `/api/v1/leave` provides leave policies, requests, summaries, and lead decisions. Leave access uses the same local bearer token and database-backed roles.
 - `/api/v1/notifications` provides a per-user notification feed and read-state controls. Approved leave decisions notify active workspace users without including leave reasons or other sensitive details.
@@ -82,7 +82,7 @@ Apply Alembic revision `019_attendance_exclusions` before starting the updated A
 
 ## Existing Admin account
 
-After the migration, existing profiles receive local account rows with a null password. Use **Forgot password** from the frontend to set the first password through Resend. If email delivery is unavailable, an operator can set it interactively without placing the password in shell history:
+After the migration, existing profiles receive local account rows with a null password. Use **Forgot password** from the frontend to set the first password through Zoho Mail. If email delivery is unavailable, an operator can set it interactively without placing the password in shell history:
 
 ```bash
 uv run python -m app.cli set-password --email admin@example.com
