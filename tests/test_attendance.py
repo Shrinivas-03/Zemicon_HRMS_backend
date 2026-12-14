@@ -1,11 +1,12 @@
-from datetime import date, datetime, timedelta, timezone
+from datetime import date, datetime, time, timedelta, timezone
 from decimal import Decimal
 from uuid import uuid4
 from zoneinfo import ZoneInfo
 
 import pytest
 from fastapi.testclient import TestClient
-from sqlalchemy import create_engine, select
+from sqlalchemy import create_engine, func, select
+from sqlalchemy.dialects import postgresql
 from sqlalchemy.orm import Session
 from sqlalchemy.pool import StaticPool
 
@@ -18,6 +19,7 @@ from app.main import app
 from app.models import (
     AttendanceDailySummary,
     AttendanceEntry,
+    AuditLog,
     NotificationRecord,
     Profile,
     Role,
@@ -30,6 +32,7 @@ from app.services.attendance import (
     record_entry,
     record_exit,
 )
+from app.services import attendance as attendance_service
 
 
 @pytest.fixture
@@ -38,6 +41,303 @@ def db_session():
     Base.metadata.create_all(engine)
     with Session(engine) as session:
         yield session
+
+
+def _past_weekdays(count: int) -> list[date]:
+    day = datetime.now(ZoneInfo("Asia/Kolkata")).date()
+    result = []
+    while len(result) < count:
+        day -= timedelta(days=1)
+        if day.weekday() < 5:
+            result.append(day)
+    return sorted(result)
+
+
+def _local_datetime(day: date, hour: int, minute: int = 0) -> datetime:
+    return datetime.combine(day, time(hour, minute), tzinfo=ZoneInfo("Asia/Kolkata"))
+
+
+def test_admin_adds_missing_checkout_audits_and_recomputes_later_streaks(db_session, monkeypatch):
+    employee_id, admin_id, lead_id, lead_role_id = uuid4(), uuid4(), uuid4(), uuid4()
+    employee = Profile(id=employee_id, name="Employee", email="employee@example.com")
+    admin = Profile(id=admin_id, name="Admin", email="admin@example.com")
+    lead = Profile(id=lead_id, name="Lead", email="lead@example.com")
+    lead_role = Role(id=lead_role_id, name="Lead")
+    prior_date, target_date, later_date_1, later_date_2 = _past_weekdays(4)
+    attendance_id = uuid4()
+    entry_local = _local_datetime(target_date, 9)
+    entry = AttendanceEntry(
+        id=attendance_id,
+        user_id=employee_id,
+        date=target_date,
+        entry_time=entry_local.astimezone(timezone.utc),
+        exit_time=None,
+        working_hours=None,
+        timezone="Asia/Kolkata",
+    )
+    db_session.add_all([
+        employee,
+        admin,
+        lead,
+        lead_role,
+        entry,
+        UserRole(id=uuid4(), user_id=lead_id, role_id=lead_role_id),
+        AttendanceDailySummary(
+            id=uuid4(), user_id=employee_id, date=prior_date,
+            total_hours=Decimal("5.00"), is_short_hours=True,
+            consecutive_short_days_count=1, leave_status=None,
+        ),
+        AttendanceDailySummary(
+            id=uuid4(), user_id=employee_id, date=later_date_1,
+            total_hours=Decimal("5.00"), is_short_hours=True,
+            consecutive_short_days_count=8, leave_status=None,
+        ),
+        AttendanceDailySummary(
+            id=uuid4(), user_id=employee_id, date=later_date_2,
+            total_hours=Decimal("5.00"), is_short_hours=True,
+            consecutive_short_days_count=9, leave_status=None,
+        ),
+    ])
+    db_session.commit()
+
+    current = Principal(admin_id, {"Admin"}, set(), set())
+    monkeypatch.setitem(app.dependency_overrides, get_db, lambda: db_session)
+    monkeypatch.setitem(app.dependency_overrides, get_principal, lambda: current)
+    client = TestClient(app)
+    reason = "Employee forgot to check out; confirmed with manager."
+    response = client.post(
+        f"/api/v1/attendance/entries/{attendance_id}/missing-checkout",
+        json={"exit_time": f"{target_date.isoformat()}T17:00", "reason": reason},
+    )
+
+    assert response.status_code == 200
+    body = response.json()
+    assert body["attendance_id"] == str(attendance_id)
+    assert body["user_id"] == str(employee_id)
+    assert body["date"] == target_date.isoformat()
+    assert body["working_hours"] == 8.0
+
+    db_session.expire_all()
+    saved_entry = db_session.get(AttendanceEntry, attendance_id)
+    saved_exit = saved_entry.exit_time
+    if saved_exit.tzinfo is None:
+        saved_exit = saved_exit.replace(tzinfo=timezone.utc)
+    assert saved_exit == _local_datetime(target_date, 17).astimezone(timezone.utc)
+    assert saved_entry.working_hours == Decimal("8.00")
+
+    summaries = db_session.scalars(
+        select(AttendanceDailySummary)
+        .where(AttendanceDailySummary.user_id == employee_id)
+        .order_by(AttendanceDailySummary.date)
+    ).all()
+    assert [(summary.date, summary.consecutive_short_days_count) for summary in summaries] == [
+        (prior_date, 1),
+        (target_date, 2),
+        (later_date_1, 3),
+        (later_date_2, 4),
+    ]
+
+    audit = db_session.scalar(
+        select(AuditLog).where(AuditLog.action == "attendance_missing_checkout_added")
+    )
+    assert audit.actor_id == admin_id
+    assert audit.record_id == str(attendance_id)
+    assert audit.details["reason"] == reason
+    assert audit.details["old_exit_time"] is None
+    assert audit.details["new_working_hours"] == "8.00"
+    assert db_session.scalar(select(func.count()).select_from(NotificationRecord)) == 0
+
+
+@pytest.mark.parametrize(
+    ("scenario", "expected_status"),
+    [
+        ("already_checked_out", 409),
+        ("before_entry", 422),
+        ("future", 422),
+        ("wrong_local_date", 422),
+    ],
+)
+def test_admin_missing_checkout_rejects_invalid_checkout(
+    db_session, monkeypatch, scenario, expected_status,
+):
+    employee_id, admin_id = uuid4(), uuid4()
+    timezone_ist = ZoneInfo("Asia/Kolkata")
+    if scenario == "future":
+        entry_date = datetime.now(timezone_ist).date() + timedelta(days=1)
+        requested_local = _local_datetime(entry_date, 10)
+    else:
+        entry_date = _past_weekdays(3)[0]
+        requested_local = {
+            "already_checked_out": _local_datetime(entry_date, 18),
+            "before_entry": _local_datetime(entry_date, 8),
+            "wrong_local_date": _local_datetime(entry_date + timedelta(days=1), 10),
+        }[scenario]
+
+    entry_local = _local_datetime(entry_date, 9)
+    recorded_exit = (
+        _local_datetime(entry_date, 17).astimezone(timezone.utc)
+        if scenario == "already_checked_out"
+        else None
+    )
+    attendance_id = uuid4()
+    db_session.add_all([
+        Profile(id=employee_id, name="Employee", email="employee@example.com"),
+        Profile(id=admin_id, name="Admin", email="admin@example.com"),
+        AttendanceEntry(
+            id=attendance_id,
+            user_id=employee_id,
+            date=entry_date,
+            entry_time=entry_local.astimezone(timezone.utc),
+            exit_time=recorded_exit,
+            working_hours=Decimal("8.00") if recorded_exit else None,
+            timezone="Asia/Kolkata",
+        ),
+    ])
+    db_session.commit()
+
+    current = Principal(admin_id, {"Admin"}, set(), set())
+    monkeypatch.setitem(app.dependency_overrides, get_db, lambda: db_session)
+    monkeypatch.setitem(app.dependency_overrides, get_principal, lambda: current)
+    client = TestClient(app)
+    response = client.post(
+        f"/api/v1/attendance/entries/{attendance_id}/missing-checkout",
+        json={
+            "exit_time": requested_local.strftime("%Y-%m-%dT%H:%M"),
+            "reason": "Correction requested by manager.",
+        },
+    )
+
+    assert response.status_code == expected_status
+    db_session.expire_all()
+    saved_entry = db_session.get(AttendanceEntry, attendance_id)
+    if scenario == "already_checked_out":
+        assert saved_entry.exit_time is not None
+        assert saved_entry.working_hours == Decimal("8.00")
+    else:
+        assert saved_entry.exit_time is None
+        assert saved_entry.working_hours is None
+    assert db_session.scalar(
+        select(func.count()).select_from(AuditLog).where(
+            AuditLog.action == "attendance_missing_checkout_added"
+        )
+    ) == 0
+
+
+def test_non_admin_cannot_add_missing_checkout(db_session, monkeypatch):
+    employee_id = uuid4()
+    entry_date = _past_weekdays(1)[0]
+    attendance_id = uuid4()
+    entry_local = _local_datetime(entry_date, 9)
+    db_session.add_all([
+        Profile(id=employee_id, name="Employee", email="employee@example.com"),
+        AttendanceEntry(
+            id=attendance_id,
+            user_id=employee_id,
+            date=entry_date,
+            entry_time=entry_local.astimezone(timezone.utc),
+            timezone="Asia/Kolkata",
+        ),
+    ])
+    db_session.commit()
+
+    current = Principal(employee_id, {"Employee"}, set(), set())
+    monkeypatch.setitem(app.dependency_overrides, get_db, lambda: db_session)
+    monkeypatch.setitem(app.dependency_overrides, get_principal, lambda: current)
+    client = TestClient(app)
+    response = client.post(
+        f"/api/v1/attendance/entries/{attendance_id}/missing-checkout",
+        json={
+            "exit_time": f"{entry_date.isoformat()}T18:00",
+            "reason": "Correction requested by manager.",
+        },
+    )
+
+    assert response.status_code == 403
+    assert db_session.get(AttendanceEntry, attendance_id).exit_time is None
+    assert db_session.scalar(select(func.count()).select_from(AuditLog)) == 0
+
+
+def test_regular_checkout_requests_row_lock(db_session, monkeypatch):
+    employee_id = uuid4()
+    current = datetime.now(timezone.utc)
+    entry_date = current.astimezone(ZoneInfo("Asia/Kolkata")).date()
+    entry = AttendanceEntry(
+        id=uuid4(),
+        user_id=employee_id,
+        date=entry_date,
+        entry_time=current - timedelta(hours=1),
+        timezone="Asia/Kolkata",
+    )
+    db_session.add(Profile(id=employee_id, name="Employee", email="employee@example.com"))
+    db_session.add(entry)
+    db_session.commit()
+
+    captured = {}
+    original_scalar = db_session.scalar
+
+    def capture_statement(statement):
+        captured["statement"] = statement
+        return original_scalar(statement)
+
+    monkeypatch.setattr(attendance_service, "require_attendance_enabled", lambda *_args: None)
+    monkeypatch.setattr(attendance_service, "finalize_daily_attendance", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr(attendance_service, "get_today_attendance", lambda *_args, **_kwargs: {"status": "COMPLETED"})
+    monkeypatch.setattr(db_session, "scalar", capture_statement)
+
+    result = record_exit(db_session, employee_id)
+
+    assert result["status"] == "COMPLETED"
+    statement = captured["statement"]
+    compiled = str(statement.compile(dialect=postgresql.dialect()))
+    assert compiled.rstrip().endswith("FOR UPDATE")
+
+
+def test_admin_correction_locks_profile_before_attendance_entry(db_session, monkeypatch):
+    employee_id, admin_id = uuid4(), uuid4()
+    target_date = _past_weekdays(1)[0]
+    entry_local = _local_datetime(target_date, 9)
+    attendance_id = uuid4()
+    db_session.add_all([
+        Profile(id=employee_id, name="Employee", email="employee@example.com"),
+        Profile(id=admin_id, name="Admin", email="admin@example.com"),
+        AttendanceEntry(
+            id=attendance_id,
+            user_id=employee_id,
+            date=target_date,
+            entry_time=entry_local.astimezone(timezone.utc),
+            timezone="Asia/Kolkata",
+        ),
+    ])
+    db_session.commit()
+
+    lock_order = []
+    original_scalar = db_session.scalar
+
+    def capture_lock_order(statement):
+        sql = str(statement.compile(dialect=postgresql.dialect())).lower()
+        if "from attendance_entries" in sql:
+            if statement._for_update_arg is not None:
+                lock_order.append("attendance_entry_lock")
+            elif "select attendance_entries.user_id" in sql:
+                lock_order.append("attendance_owner_read")
+        elif "from profiles" in sql and statement._for_update_arg is not None:
+            lock_order.append("profile_lock")
+        return original_scalar(statement)
+
+    monkeypatch.setattr(db_session, "scalar", capture_lock_order)
+    attendance_service.add_missing_checkout(
+        db_session,
+        attendance_id,
+        datetime.combine(target_date, time(17)),
+        reason="Employee forgot to check out.",
+        actor_id=admin_id,
+    )
+
+    assert lock_order[:3] == [
+        "attendance_owner_read",
+        "profile_lock",
+        "attendance_entry_lock",
+    ]
 
 
 def test_admin_exclusion_disables_attendance_and_revokes_outstanding_qr(db_session, monkeypatch):

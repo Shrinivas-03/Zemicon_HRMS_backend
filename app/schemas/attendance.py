@@ -1,3 +1,4 @@
+from datetime import datetime
 from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
@@ -35,3 +36,27 @@ class AttendanceChallengeComplete(BaseModel):
 
     challenge_token: str = Field(min_length=40, max_length=100)
     location: AttendanceLocation
+
+
+class AdminMissingCheckoutRequest(BaseModel):
+    """A checkout time entered by an admin for an open attendance entry."""
+
+    model_config = ConfigDict(extra='forbid')
+
+    exit_time: datetime
+    reason: str = Field(min_length=5, max_length=500)
+
+    @field_validator('exit_time')
+    @classmethod
+    def require_local_checkout_time(cls, value: datetime) -> datetime:
+        if value.tzinfo is not None:
+            raise ValueError('Checkout time must be entered in the attendance timezone')
+        return value
+
+    @field_validator('reason')
+    @classmethod
+    def require_meaningful_reason(cls, value: str) -> str:
+        value = value.strip()
+        if len(value) < 5:
+            raise ValueError('Please enter a correction reason (at least 5 characters)')
+        return value

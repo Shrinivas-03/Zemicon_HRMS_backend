@@ -17,10 +17,12 @@ from app.api.dependencies import (
 )
 from app.db.session import get_db
 from app.schemas.attendance import (
+    AdminMissingCheckoutRequest,
     AttendanceChallengeComplete,
     AttendanceChallengeCreate,
 )
 from app.services.attendance import (
+    add_missing_checkout,
     complete_attendance_challenge,
     create_attendance_challenge,
     finalize_daily_attendance,
@@ -246,6 +248,25 @@ def get_organization_attendance(
 
     return get_organization_attendance_overview(
         db, target_date, employee_only='Admin' not in user.roles,
+    )
+
+
+@router.post("/entries/{entry_id}/missing-checkout")
+def create_missing_checkout(
+    entry_id: UUID,
+    data: AdminMissingCheckoutRequest,
+    request: Request,
+    user: Principal = Depends(require_admin),
+    db: Session = Depends(get_db),
+):
+    """Add a missing checkout to an open attendance entry, with an audit record."""
+    return add_missing_checkout(
+        db,
+        entry_id,
+        data.exit_time,
+        reason=data.reason,
+        actor_id=user.id,
+        ip_address=request.client.host if request.client else None,
     )
 
 

@@ -7,7 +7,7 @@ import logging
 import math
 import secrets
 from uuid import UUID, uuid4
-from zoneinfo import ZoneInfo
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from fastapi import HTTPException
 from sqlalchemy import and_, delete, func, or_, select
@@ -19,6 +19,7 @@ from app.models import (
     AttendanceChallenge,
     AttendanceEntry,
     AttendanceExclusion,
+    AuditLog,
     LeaveRequest,
     Profile,
     Role,
@@ -424,7 +425,7 @@ def record_exit(
         select(AttendanceEntry).where(
             AttendanceEntry.user_id == user_id,
             AttendanceEntry.date == today,
-        )
+        ).with_for_update()
     )
     if not entry:
         raise HTTPException(
@@ -464,6 +465,193 @@ def record_exit(
     # per-user action to finalize every employee in the organization.
     finalize_daily_attendance(db, today, tz_str, employee_ids=[user_id])
     return get_today_attendance(db, user_id, tz_str)
+
+
+def _recompute_later_attendance_streaks(db: Session, user_id: UUID, corrected_date: date) -> None:
+    """Recalculate existing summaries after a corrected date without sending alerts."""
+    summaries = db.scalars(
+        select(AttendanceDailySummary)
+        .where(
+            AttendanceDailySummary.user_id == user_id,
+            AttendanceDailySummary.date > corrected_date,
+        )
+        .order_by(AttendanceDailySummary.date)
+    ).all()
+    if not summaries:
+        return
+
+    previous_working_summary = db.scalar(
+        select(AttendanceDailySummary)
+        .where(
+            AttendanceDailySummary.user_id == user_id,
+            AttendanceDailySummary.date <= corrected_date,
+            AttendanceDailySummary.leave_status.is_(None),
+        )
+        .order_by(AttendanceDailySummary.date.desc())
+    )
+    employee_email = db.scalar(select(Profile.email).where(Profile.id == user_id))
+    if employee_email is None:
+        return
+
+    last_exclusion_end = db.scalar(
+        select(func.max(AttendanceExclusion.ends_on)).where(
+            AttendanceExclusion.email == employee_email.strip().casefold(),
+            AttendanceExclusion.ends_on > AttendanceExclusion.starts_on,
+            AttendanceExclusion.ends_on <= corrected_date,
+        )
+    )
+    future_exclusion_ends = db.scalars(
+        select(AttendanceExclusion.ends_on)
+        .where(
+            AttendanceExclusion.email == employee_email.strip().casefold(),
+            AttendanceExclusion.ends_on > AttendanceExclusion.starts_on,
+            AttendanceExclusion.ends_on > corrected_date,
+            AttendanceExclusion.ends_on <= summaries[-1].date,
+        )
+        .order_by(AttendanceExclusion.ends_on)
+    ).all()
+    exclusion_index = 0
+
+    for summary in summaries:
+        while (
+            exclusion_index < len(future_exclusion_ends)
+            and future_exclusion_ends[exclusion_index] <= summary.date
+        ):
+            last_exclusion_end = future_exclusion_ends[exclusion_index]
+            exclusion_index += 1
+
+        # Weekends and approved leave have no working-day streak of their own,
+        # but the prior working day still seeds the next eligible day.
+        if summary.leave_status is not None:
+            summary.consecutive_short_days_count = 0
+            continue
+
+        if summary.is_short_hours:
+            previous_count = 0
+            if (
+                previous_working_summary is not None
+                and (
+                    last_exclusion_end is None
+                    or previous_working_summary.date >= last_exclusion_end
+                )
+            ):
+                previous_count = previous_working_summary.consecutive_short_days_count
+            summary.consecutive_short_days_count = previous_count + 1
+        else:
+            summary.consecutive_short_days_count = 0
+
+        previous_working_summary = summary
+
+
+def add_missing_checkout(
+    db: Session,
+    entry_id: UUID,
+    exit_time: datetime,
+    *,
+    reason: str,
+    actor_id: UUID,
+    ip_address: str | None = None,
+) -> dict:
+    """Record one admin-supplied checkout for an entry that has none yet."""
+    owner_id = db.scalar(
+        select(AttendanceEntry.user_id).where(AttendanceEntry.id == entry_id)
+    )
+    if owner_id is None:
+        raise HTTPException(404, "Attendance entry not found")
+
+    # Match the QR path's profile-before-attendance lock order. This prevents
+    # deadlocks with QR checkout, which holds the profile lock before calling
+    # record_exit and locking the attendance row.
+    profile = db.scalar(
+        select(Profile).where(Profile.id == owner_id).with_for_update()
+    )
+    if profile is None:
+        raise HTTPException(404, "Attendance entry not found")
+
+    entry = db.scalar(
+        select(AttendanceEntry)
+        .where(AttendanceEntry.id == entry_id)
+        .with_for_update()
+    )
+    if entry is None:
+        raise HTTPException(404, "Attendance entry not found")
+    if entry.user_id != owner_id:
+        raise HTTPException(409, "The attendance entry owner changed; reload and try again")
+    if entry.exit_time is not None:
+        raise HTTPException(409, "This attendance entry already has a checkout")
+
+    timezone_name = entry.timezone or get_settings().app_timezone or "Asia/Kolkata"
+    try:
+        local_timezone = ZoneInfo(timezone_name)
+    except ZoneInfoNotFoundError:
+        raise HTTPException(409, "The attendance entry has an invalid timezone") from None
+
+    entry_time = entry.entry_time
+    if entry_time.tzinfo is None:
+        entry_time = entry_time.replace(tzinfo=timezone.utc)
+
+    # datetime-local inputs arrive without an offset. Interpret those values in
+    # the timezone captured on clock-in, then persist all timestamps in UTC.
+    if exit_time.tzinfo is None:
+        local_exit_time = exit_time.replace(tzinfo=local_timezone)
+    else:
+        local_exit_time = exit_time.astimezone(local_timezone)
+    if local_exit_time.date() != entry.date:
+        raise HTTPException(422, "Checkout must be on the same local date as check-in")
+    exit_time_utc = local_exit_time.astimezone(timezone.utc)
+    now_utc = datetime.now(timezone.utc)
+
+    if exit_time_utc <= entry_time.astimezone(timezone.utc):
+        raise HTTPException(422, "Checkout time must be after the employee's check-in")
+    if exit_time_utc > now_utc:
+        raise HTTPException(422, "Checkout time cannot be in the future")
+
+    hours = Decimal(str(round((exit_time_utc - entry_time.astimezone(timezone.utc)).total_seconds() / 3600, 2)))
+    if hours > Decimal("99.99"):
+        raise HTTPException(422, "Checkout time is too far after check-in")
+
+    previous_working_hours = entry.working_hours
+    entry.exit_time = exit_time_utc
+    entry.working_hours = hours
+    db.add(AuditLog(
+        actor_id=actor_id,
+        action="attendance_missing_checkout_added",
+        record_type="attendance_entry",
+        record_id=str(entry.id),
+        details={
+            "employee_id": str(entry.user_id),
+            "attendance_date": entry.date.isoformat(),
+            "old_exit_time": None,
+            "new_exit_time": exit_time_utc.isoformat(),
+            "old_working_hours": str(previous_working_hours) if previous_working_hours is not None else None,
+            "new_working_hours": f"{hours:.2f}",
+            "timezone": timezone_name,
+            "reason": reason.strip(),
+        },
+        ip_address=ip_address,
+    ))
+
+    # Recompute this employee's daily summary in the same transaction as the
+    # correction and its audit record.
+    finalize_daily_attendance(
+        db,
+        entry.date,
+        timezone_name,
+        employee_ids=[entry.user_id],
+        suppress_alerts=entry.date < get_current_date(timezone_name),
+        commit=False,
+    )
+    _recompute_later_attendance_streaks(db, entry.user_id, entry.date)
+    db.commit()
+    db.refresh(entry)
+    return {
+        "attendance_id": str(entry.id),
+        "user_id": str(entry.user_id),
+        "date": entry.date.isoformat(),
+        "exit_time": entry.exit_time.isoformat() if entry.exit_time else None,
+        "working_hours": float(entry.working_hours) if entry.working_hours is not None else None,
+        "timezone": timezone_name,
+    }
 
 
 def get_employee_attendance_history(
@@ -637,6 +825,7 @@ def get_organization_attendance_overview(
 
         items.append({
             "user_id": str(emp.id),
+            "attendance_id": str(e.id) if e else None,
             "name": emp.name,
             "email": emp.email,
             "department": emp.department,
@@ -644,6 +833,7 @@ def get_organization_attendance_overview(
             "status": status,
             "entry_time": e.entry_time.isoformat() if (e and e.entry_time) else None,
             "exit_time": e.exit_time.isoformat() if (e and e.exit_time) else None,
+            "timezone": e.timezone if e else (tz_name or get_settings().app_timezone or "Asia/Kolkata"),
             "entry_location": _attendance_location(
                 e.entry_latitude, e.entry_longitude, e.entry_accuracy_meters,
             ) if e else None,
@@ -677,6 +867,9 @@ def finalize_daily_attendance(
     target_date: date | None = None,
     tz_name: str | None = None,
     employee_ids: list[UUID] | None = None,
+    *,
+    suppress_alerts: bool = False,
+    commit: bool = True,
 ) -> dict:
     """
     Finalize daily attendance records and evaluate Section 4.2 consecutive short-hours alert rule:
@@ -793,7 +986,7 @@ def finalize_daily_attendance(
             consecutive_count = prev_count + 1
 
             # Trigger Section 4.2 consecutive short-hours alert when sequence reaches 2
-            if consecutive_count == 2:
+            if consecutive_count == 2 and not suppress_alerts:
                 prev_date_str = prev_summary.date.isoformat() if prev_summary else "previous working day"
                 prev_hours_str = str(prev_summary.total_hours) if prev_summary else "<9.0"
 
@@ -830,7 +1023,8 @@ def finalize_daily_attendance(
 
         processed_count += 1
 
-    db.commit()
+    if commit:
+        db.commit()
     logger.info(
         "Finalized attendance for %s. Processed: %d, Short hours: %d, Alerts: %d",
         target_date,
