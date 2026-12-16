@@ -21,6 +21,41 @@ Existing invitation and recovery mail flows retain their response semantics. In 
 
 ## How delivery works
 
+### VPS deployment without Supabase
+
+Set `NOTIFICATION_REALTIME_ENABLED=false` in the backend `.env` to disable the hosted bridge. The frontend uses the authenticated `/api/backend/notifications/events` stream instead. The stream uses PostgreSQL notification revisions from migration 020 and works when the Supabase outbox trigger is disabled. Keep the route on the Next.js proxy. A successful response uses `text/event-stream` and `X-Accel-Buffering: no`.
+
+Device alerts use Web Push separately. For a checkout at `/home/ubuntu/Zemicon_HRMS_backend`, install and start the included units:
+
+```bash
+cd ~/Zemicon_HRMS_backend
+sudo install -m 644 deploy/systemd/zemicon-notifications-{worker,beat}.service /etc/systemd/system/
+sudo systemctl daemon-reload
+sudo systemctl enable --now zemicon-notifications-worker zemicon-notifications-beat
+sudo rabbitmqctl list_queues -p zemicon name messages consumers
+```
+
+Set `NOTIFICATION_BROKER_URL`, the VAPID public key, an absolute private PEM path readable by `ubuntu`, and the VAPID subject in `.env`. From the backend checkout, verify the keys without printing them:
+
+```bash
+.venv/bin/python - <<'PY'
+from app.core.config import get_settings
+from app.services.notification_push import load_vapid_signer
+
+settings = get_settings()
+load_vapid_signer(
+    settings.notification_vapid_public_key,
+    settings.notification_vapid_private_key,
+    settings.notification_vapid_subject,
+)
+print('VAPID configuration is valid')
+PY
+```
+
+Restart the API and both Celery services after changing these settings. Open **Notifications** on the recipient’s device, enable notifications and confirm **This device** appears. On iPhone or iPad, do this from the installed Home Screen app. Assign a new task to that recipient and verify both the live feed and a device alert.
+
+### Supabase Realtime deployment
+
 Migration 022 writes private Realtime signals to a PostgreSQL outbox in the same transaction as each notification insert or read-state change. The FastAPI process forwards only an opaque notification ID (or an empty invalidation) to Supabase Realtime's Broadcast REST API. This works when `DATABASE_URL` points to a local PostgreSQL server; that database does not need Supabase's `realtime` schema. The browser shares one private WebSocket connection across the navbar, dashboard and Notifications page, then refreshes its data through FastAPI after a signal, reconnect or return to the tab. When Realtime is unavailable, visible tabs continue fetching every 20 seconds.
 
 For local PostgreSQL deployments, apply [`supabase-realtime-notification-policies.sql`](supabase-realtime-notification-policies.sql) once in the Supabase project's SQL Editor. Migration 017 can create these policies only when Alembic runs against a database that has Supabase's `realtime` schema; a local workspace database does not have that schema. Set `NOTIFICATION_REALTIME_ENABLED=true`, the Supabase public publishable/anon key, and the project's trusted JWT signing secret in the backend environment. Keep the signing secret and server-only `SUPABASE_SECRET_KEY` out of the browser. `NOTIFICATION_REALTIME_URL` may be blank when `SUPABASE_URL` is set. The API issues five-minute, recipient-scoped JWTs; never replace this with a public channel.

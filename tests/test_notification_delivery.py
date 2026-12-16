@@ -353,14 +353,21 @@ def test_essential_email_uses_zoho_smtp_and_keeps_invitation_and_recovery_links(
 
 
 def test_realtime_token_requires_enablement_and_carries_only_recipient_scope(monkeypatch):
-    settings = Settings(_env_file=None, notification_realtime_url="https://example.supabase.co",
+    settings = Settings(_env_file=None, notification_realtime_enabled=False,
+                        notification_realtime_url="https://example.supabase.co",
                         notification_realtime_public_key="test-public-key",
                         notification_realtime_signing_secret="test-signing-key-only-not-production")
     monkeypatch.setattr("app.api.v1.notifications.get_settings", lambda: settings)
     user = Principal(uuid4(), {"Employee"}, set(), set(), "Employee", "emp@example.com")
-    assert delivery_config(user)["realtime"] is None
+    monkeypatch.setattr("app.services.notification_realtime.get_settings", lambda: settings)
+    monkeypatch.setattr("app.services.notification_realtime.SUPABASE_KEY", "test-service-key")
+    config = delivery_config(user)
+    assert config["realtime"] is None
+    assert config["live_stream"] is True
     settings.notification_realtime_enabled = True
-    config = delivery_config(user)["realtime"]
+    config = delivery_config(user)
+    assert config["live_stream"] is False
+    config = config["realtime"]
     claims = jwt.decode(config["token"], settings.notification_realtime_signing_secret,
                         algorithms=["HS256"], audience="authenticated")
     assert claims["role"] == "authenticated"

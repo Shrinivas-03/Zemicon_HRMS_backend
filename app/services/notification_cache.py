@@ -38,12 +38,16 @@ def get_notification_cache() -> Redis | None:
         return None
 
 
-def notification_snapshot_key(db: Session, user_id: UUID) -> str:
+def notification_feed_revision(db: Session, user_id: UUID) -> str:
     revision = db.scalar(text("""
         SELECT revision FROM public.notification_feed_revisions WHERE user_id = :user_id
     """), {"user_id": user_id})
+    return str(revision or "empty")
+
+
+def notification_snapshot_key(db: Session, user_id: UUID) -> str:
     prefix = get_settings().notification_redis_prefix
-    return f"{prefix}:notifications:v1:{user_id}:{revision or 'empty'}"
+    return f"{prefix}:notifications:v1:{user_id}:{notification_feed_revision(db, user_id)}"
 
 
 def read_snapshot(cache: Redis, key: str) -> dict | None:

@@ -68,3 +68,47 @@ def test_notifications_visible_only_for_3_days_and_auto_removed():
             assert [n.id for n in remaining] == [recent_id]
     finally:
         app.dependency_overrides.clear()
+
+
+def test_notification_stream_is_private_and_stops_on_revocation(monkeypatch):
+    from app.api.v1 import notifications
+    from app.core.config import get_settings
+    from app.core.security import create_access_token
+    from app.models import Role, UserAccount, UserRole
+
+    engine = create_engine("sqlite://", connect_args={"check_same_thread": False}, poolclass=StaticPool)
+    Base.metadata.create_all(engine)
+    user_id, role_id = uuid4(), uuid4()
+    email = "stream@example.com"
+    with Session(engine) as session:
+        session.add_all([
+            Profile(id=user_id, name="Employee", email=email),
+            Role(id=role_id, name="Employee"),
+            UserAccount(id=user_id, email=email),
+            UserRole(user_id=user_id, role_id=role_id),
+        ])
+        session.commit()
+
+    monkeypatch.setattr(get_settings(), "auth_secret_key", "a-notification-test-key-of-sufficient-length")
+    token = create_access_token(str(user_id), email, 0)
+    monkeypatch.setattr(notifications, "SessionLocal", lambda: Session(engine))
+    revisions = iter(("initial", "changed", "after-revocation"))
+
+    def read_revision(session, recipient):
+        assert recipient == user_id
+        revision = next(revisions)
+        if revision == "after-revocation":
+            session.get(UserAccount, user_id).token_version += 1
+            session.commit()
+        return revision
+
+    monkeypatch.setattr(notifications, "notification_feed_revision", read_revision)
+    client = TestClient(app)
+    url = "/api/v1/notifications/events"
+    assert client.get(url).status_code == 401
+
+    response = client.get(url + f"?user_id={uuid4()}", headers={"Authorization": f"Bearer {token}"})
+    assert response.status_code == 200
+    assert response.headers["content-type"].startswith("text/event-stream")
+    assert response.headers["x-accel-buffering"] == "no"
+    assert response.text == "event: change\ndata: {}\n\n" * 2

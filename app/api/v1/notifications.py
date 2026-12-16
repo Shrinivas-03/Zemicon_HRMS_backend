@@ -1,3 +1,4 @@
+import asyncio
 import json
 from datetime import datetime, timedelta, timezone
 from uuid import UUID, uuid4, uuid5
@@ -6,16 +7,19 @@ import jwt
 from pydantic import BaseModel, ConfigDict, Field, StrictBool, field_validator
 
 from fastapi import APIRouter, Depends, HTTPException, Query
+from fastapi.concurrency import run_in_threadpool
+from fastapi.responses import StreamingResponse
+from fastapi.security import HTTPAuthorizationCredentials
 from redis import RedisError
 from sqlalchemy import delete, func, select, text, update
 from sqlalchemy.orm import Session
 
-from app.api.dependencies import Principal, get_principal
+from app.api.dependencies import Principal, bearer, get_auth_identity, get_principal
 from app.core.config import get_settings
-from app.db.session import get_db
+from app.db.session import SessionLocal, get_db
 from app.models import NotificationRecord
 from app.services.notification_cache import (
-    get_notification_cache, notification_snapshot_key, read_snapshot, write_snapshot,
+    get_notification_cache, notification_feed_revision, notification_snapshot_key, read_snapshot, write_snapshot,
 )
 from app.services.notification_realtime import realtime_base_url, realtime_is_configured
 from app.services.notification_policy import PUSH_CATEGORIES
@@ -155,7 +159,51 @@ def delivery_config(user: Principal = Depends(get_principal)):
                 'workspace_notification_recipient': str(user.id),
             }, settings.notification_realtime_signing_secret, algorithm='HS256'),
         }
-    return {'realtime': realtime, 'push_public_key': settings.notification_vapid_public_key}
+    return {
+        'realtime': realtime,
+        'live_stream': realtime is None,
+        'push_public_key': settings.notification_vapid_public_key,
+    }
+
+
+@router.get('/events')
+def notification_events(credentials: HTTPAuthorizationCredentials | None = Depends(bearer)):
+    """Stream per-account invalidations without holding database connections open."""
+    if credentials is None:
+        raise HTTPException(401, 'Authentication required', headers={'WWW-Authenticate': 'Bearer'})
+    with SessionLocal() as db:
+        user = get_principal(get_auth_identity(credentials, db), db)
+        revision = notification_feed_revision(db, user.id)
+
+    def check_revision(last_revision: str, heartbeat: bool):
+        with SessionLocal() as db:
+            current = notification_feed_revision(db, user.id)
+            if heartbeat or current != last_revision:
+                get_principal(get_auth_identity(credentials, db), db)
+            return current
+
+    async def events():
+        current = revision
+        # The feed could have changed between its initial fetch and this connection.
+        yield 'event: change\ndata: {}\n\n'
+        for tick in range(1, 61):
+            await asyncio.sleep(1)
+            heartbeat = tick % 15 == 0
+            try:
+                next_revision = await run_in_threadpool(check_revision, current, heartbeat)
+            except HTTPException:
+                return
+            if next_revision != current:
+                current = next_revision
+                yield 'event: change\ndata: {}\n\n'
+            elif heartbeat:
+                yield ': heartbeat\n\n'
+
+    return StreamingResponse(
+        events(),
+        media_type='text/event-stream',
+        headers={'Cache-Control': 'no-store', 'X-Accel-Buffering': 'no'},
+    )
 
 
 @router.get('/devices')
