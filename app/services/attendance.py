@@ -20,6 +20,7 @@ from app.models import (
     AttendanceEntry,
     AttendanceExclusion,
     AuditLog,
+    DailyUpdate,
     LeaveRequest,
     Profile,
     Role,
@@ -49,6 +50,18 @@ def get_current_time(tz_name: str | None = None) -> datetime:
     return datetime.now(tz)
 
 
+def _require_daily_update_for_checkout(db: Session, user_id: UUID, work_date: date) -> None:
+    update_id = db.scalar(select(DailyUpdate.id).where(
+        DailyUpdate.author_id == user_id,
+        DailyUpdate.work_date == work_date,
+    ))
+    if update_id is None:
+        raise HTTPException(409, detail={
+            "code": "daily_update_required",
+            "message": "Submit today's daily update before checking out.",
+        })
+
+
 def create_attendance_challenge(db: Session, user_id: UUID, action: str) -> dict:
     """Create a two-minute one-time QR capability; persist only its SHA-256 digest."""
     if action not in {"entry", "exit"}:
@@ -63,6 +76,8 @@ def create_attendance_challenge(db: Session, user_id: UUID, action: str) -> dict
     if profile_id is None:
         raise HTTPException(404, "Attendance user not found")
     require_attendance_enabled(db, user_id)
+    if action == "exit":
+        _require_daily_update_for_checkout(db, user_id, get_current_date())
 
     # Challenges are valid for only two minutes. Keep a short audit window,
     # while deleting stale rows on the indexed expiry column during issuance.
@@ -439,6 +454,8 @@ def record_exit(
             detail="Daily exit has already been recorded for today.",
         )
 
+    _require_daily_update_for_checkout(db, user_id, today)
+
     # Calculate working hours
     entry_time = entry.entry_time
     if entry_time.tzinfo is None:
@@ -654,6 +671,100 @@ def add_missing_checkout(
     }
 
 
+def _checkin_role_filters():
+    employee_or_lead = select(UserRole.user_id).join(Role, Role.id == UserRole.role_id).where(
+        func.lower(Role.name).in_(("employee", "lead")),
+    )
+    admins = select(UserRole.user_id).join(Role, Role.id == UserRole.role_id).where(
+        func.lower(Role.name) == "admin",
+    )
+    return Profile.id.in_(employee_or_lead), Profile.id.not_in(admins)
+
+
+def add_missing_checkin(
+    db: Session,
+    employee_id: UUID,
+    target_date: date,
+    entry_time: datetime,
+    *,
+    reason: str,
+    actor_id: UUID,
+    ip_address: str | None = None,
+) -> dict:
+    """Record a check-in when the employee has no attendance entry for the date."""
+    timezone_name = get_settings().app_timezone or "Asia/Kolkata"
+    try:
+        local_timezone = ZoneInfo(timezone_name)
+    except ZoneInfoNotFoundError:
+        raise HTTPException(409, "The attendance timezone is invalid") from None
+
+    local_entry_time = entry_time.replace(tzinfo=local_timezone)
+    entry_time_utc = local_entry_time.astimezone(timezone.utc)
+    if local_entry_time.date() != target_date:
+        raise HTTPException(422, "Check-in must be on the selected local attendance date")
+    if entry_time_utc > datetime.now(timezone.utc):
+        raise HTTPException(422, "Check-in time cannot be in the future")
+    if entry_time_utc.astimezone(local_timezone).replace(tzinfo=None) != entry_time:
+        raise HTTPException(422, "Check-in time does not exist in the attendance timezone")
+
+    # Use the same profile lock as the QR path before checking for an entry.
+    if db.scalar(select(Profile.id).where(Profile.id == employee_id).with_for_update()) is None:
+        raise HTTPException(404, "Attendance employee not found")
+    if db.scalar(select(Profile.id).where(
+        Profile.id == employee_id,
+        Profile.is_active.is_(True),
+        attendance_eligible_profile(target_date),
+        *_checkin_role_filters(),
+    )) is None:
+        raise HTTPException(409, "This employee is not eligible for attendance on the selected date")
+    if db.scalar(select(AttendanceEntry.id).where(
+        AttendanceEntry.user_id == employee_id,
+        AttendanceEntry.date == target_date,
+    )) is not None:
+        raise HTTPException(409, "This employee already has a check-in on the selected date")
+
+    entry = AttendanceEntry(
+        id=uuid4(),
+        user_id=employee_id,
+        date=target_date,
+        entry_time=entry_time_utc,
+        timezone=timezone_name,
+    )
+    db.add(entry)
+    db.add(AuditLog(
+        actor_id=actor_id,
+        action="attendance_missing_checkin_added",
+        record_type="attendance_entry",
+        record_id=str(entry.id),
+        details={
+            "employee_id": str(employee_id),
+            "attendance_date": target_date.isoformat(),
+            "old_entry_time": None,
+            "new_entry_time": entry_time_utc.isoformat(),
+            "timezone": timezone_name,
+            "reason": reason.strip(),
+        },
+        ip_address=ip_address,
+    ))
+    finalize_daily_attendance(
+        db,
+        target_date,
+        timezone_name,
+        employee_ids=[employee_id],
+        suppress_alerts=True,
+        commit=False,
+    )
+    _recompute_later_attendance_streaks(db, employee_id, target_date)
+    db.commit()
+    return {
+        "attendance_id": str(entry.id),
+        "user_id": str(employee_id),
+        "date": target_date.isoformat(),
+        "entry_time": entry_time_utc.isoformat(),
+        "timezone": timezone_name,
+    }
+
+
 def get_employee_attendance_history(
     db: Session,
     user_id: UUID,
@@ -777,6 +888,12 @@ def get_organization_attendance_overview(
         )
     employees = db.scalars(employee_query.order_by(Profile.name)).all()
     employee_ids = [e.id for e in employees]
+    checkin_eligible_ids = set()
+    if not employee_only and target_date <= get_current_date(tz_name):
+        checkin_eligible_ids = set(db.scalars(select(Profile.id).where(
+            Profile.id.in_(employee_ids),
+            *_checkin_role_filters(),
+        )).all())
 
     entries = db.scalars(
         select(AttendanceEntry).where(
@@ -826,6 +943,7 @@ def get_organization_attendance_overview(
         items.append({
             "user_id": str(emp.id),
             "attendance_id": str(e.id) if e else None,
+            "can_add_missing_checkin": e is None and emp.id in checkin_eligible_ids,
             "name": emp.name,
             "email": emp.email,
             "department": emp.department,

@@ -4,6 +4,7 @@ from uuid import uuid4
 from zoneinfo import ZoneInfo
 
 import pytest
+from fastapi import HTTPException
 from fastapi.testclient import TestClient
 from sqlalchemy import create_engine, func, select
 from sqlalchemy.dialects import postgresql
@@ -20,9 +21,11 @@ from app.models import (
     AttendanceDailySummary,
     AttendanceEntry,
     AuditLog,
+    DailyUpdate,
     NotificationRecord,
     Profile,
     Role,
+    UserAccount,
     UserRole,
 )
 from app.services.attendance import (
@@ -55,6 +58,57 @@ def _past_weekdays(count: int) -> list[date]:
 
 def _local_datetime(day: date, hour: int, minute: int = 0) -> datetime:
     return datetime.combine(day, time(hour, minute), tzinfo=ZoneInfo("Asia/Kolkata"))
+
+
+def test_admin_adds_missing_checkin_and_audits_once(db_session, monkeypatch):
+    employee_id, admin_id, role_id = uuid4(), uuid4(), uuid4()
+    target_date, later_date = _past_weekdays(2)
+    db_session.add_all([
+        Profile(id=employee_id, name="Employee", email="employee@example.com"),
+        Profile(id=admin_id, name="Admin", email="admin@example.com"),
+        Role(id=role_id, name="Employee"),
+    ])
+    db_session.flush()
+    db_session.add_all([
+        UserRole(user_id=employee_id, role_id=role_id),
+        AttendanceDailySummary(
+            user_id=employee_id, date=target_date, total_hours=Decimal("0"),
+            is_short_hours=True, consecutive_short_days_count=1,
+        ),
+        AttendanceDailySummary(
+            user_id=employee_id, date=later_date, total_hours=Decimal("7"),
+            is_short_hours=True, consecutive_short_days_count=2,
+        ),
+    ])
+    db_session.commit()
+    monkeypatch.setitem(app.dependency_overrides, get_db, lambda: db_session)
+    monkeypatch.setitem(
+        app.dependency_overrides, get_principal,
+        lambda: Principal(id=admin_id, roles={"Admin"}, team_ids=set(), lead_team_ids=set()),
+    )
+    path = f"/api/v1/attendance/employees/{employee_id}/missing-checkin"
+    local_time = _local_datetime(target_date, 9)
+    payload = {
+        "entry_time": local_time.replace(tzinfo=None).isoformat(),
+        "target_date": target_date.isoformat(),
+        "reason": "Office device was offline",
+    }
+    with TestClient(app) as client:
+        response = client.post(path, json=payload)
+        assert response.status_code == 201
+        assert response.json()["entry_time"] == local_time.astimezone(timezone.utc).isoformat()
+        assert client.post(path, json=payload).status_code == 409
+
+    entry = db_session.scalar(select(AttendanceEntry))
+    assert entry.exit_time is None and entry.entry_latitude is None
+    audit = db_session.execute(select(AuditLog)).scalar_one()
+    assert audit.actor_id == admin_id
+    assert audit.action == "attendance_missing_checkin_added"
+    assert audit.details["reason"] == payload["reason"]
+    assert audit.record_id == str(entry.id)
+    summary = db_session.execute(select(AttendanceDailySummary)).scalar_one()
+    assert summary.date == later_date
+    assert summary.consecutive_short_days_count == 1
 
 
 def test_admin_adds_missing_checkout_audits_and_recomputes_later_streaks(db_session, monkeypatch):
@@ -270,13 +324,15 @@ def test_regular_checkout_requests_row_lock(db_session, monkeypatch):
     )
     db_session.add(Profile(id=employee_id, name="Employee", email="employee@example.com"))
     db_session.add(entry)
+    db_session.add(DailyUpdate(author_id=employee_id, work_date=entry_date, completed="Completed work"))
     db_session.commit()
 
     captured = {}
     original_scalar = db_session.scalar
 
     def capture_statement(statement):
-        captured["statement"] = statement
+        if statement.column_descriptions[0]["entity"] is AttendanceEntry:
+            captured["statement"] = statement
         return original_scalar(statement)
 
     monkeypatch.setattr(attendance_service, "require_attendance_enabled", lambda *_args: None)
@@ -456,7 +512,13 @@ def test_historical_exemption_does_not_count_as_absence_or_continue_short_streak
 def test_attendance_entry_and_exit_flow(db_session: Session):
     emp_id = uuid4()
     emp = Profile(id=emp_id, name="Test Employee", email="test@zemicon.in", is_active=True)
-    db_session.add(emp)
+    role = Role(id=uuid4(), name="Employee")
+    db_session.add_all([emp, role])
+    db_session.flush()
+    db_session.add_all([
+        UserAccount(id=emp_id, email=emp.email),
+        UserRole(user_id=emp_id, role_id=role.id),
+    ])
     db_session.commit()
 
     # 1. Initially not clocked in
@@ -481,15 +543,58 @@ def test_attendance_entry_and_exit_flow(db_session: Session):
         record_entry(db_session, emp_id)
     assert "Daily entry already recorded" in str(exc.value)
 
-    # 5. Record clock-out
-    exit_res = record_exit(db_session, emp_id)
+    # 5. An update from a different employee or a previous date cannot qualify.
+    today = attendance_service.get_current_date()
+    other_id = uuid4()
+    db_session.add(Profile(id=other_id, name="Coworker", email="other@zemicon.in"))
+    db_session.flush()
+    db_session.add_all([
+        DailyUpdate(author_id=other_id, work_date=today, completed="Coworker's work"),
+        DailyUpdate(author_id=emp_id, work_date=today - timedelta(days=1), completed="Yesterday's work"),
+    ])
+    db_session.commit()
+    for operation in (
+        lambda: attendance_service.create_attendance_challenge(db_session, emp_id, "exit"),
+        lambda: record_exit(db_session, emp_id),
+    ):
+        with pytest.raises(HTTPException) as missing_update:
+            operation()
+        assert missing_update.value.status_code == 409
+        assert missing_update.value.detail["code"] == "daily_update_required"
+    assert get_today_attendance(db_session, emp_id)["is_clocked_in"]
+
+    # 6. Record clock-out after saving today's own update.
+    today_update = DailyUpdate(author_id=emp_id, work_date=today, completed="Today's work")
+    db_session.add(today_update)
+    db_session.commit()
+    qr = attendance_service.create_attendance_challenge(db_session, emp_id, "exit")
+    assert qr["action"] == "exit"
+    # A previously issued token must still be checked at the point of checkout.
+    today_update.work_date = today + timedelta(days=1)
+    db_session.commit()
+    settings = attendance_service.get_settings()
+    location = {
+        "latitude": settings.attendance_office_latitude,
+        "longitude": settings.attendance_office_longitude,
+        "accuracy_meters": 1,
+    }
+    with pytest.raises(HTTPException) as missing_update:
+        attendance_service.complete_attendance_challenge(db_session, qr["challenge_token"], location)
+    assert missing_update.value.detail["code"] == "daily_update_required"
+    db_session.rollback()
+    today_update.work_date = today
+    db_session.commit()
+    assert attendance_service.complete_attendance_challenge(
+        db_session, qr["challenge_token"], location,
+    ) == {"status": "ok", "action": "exit"}
+    exit_res = get_today_attendance(db_session, emp_id)
     assert exit_res["status"] == "COMPLETED"
     assert exit_res["is_clocked_in"] is False
     assert exit_res["is_completed"] is True
     assert exit_res["exit_time"] is not None
     assert exit_res["working_hours"] is not None
 
-    # 6. Cannot record exit twice
+    # 7. Cannot record exit twice
     with pytest.raises(Exception) as exc:
         record_exit(db_session, emp_id)
     assert "Daily exit has already been recorded" in str(exc.value)

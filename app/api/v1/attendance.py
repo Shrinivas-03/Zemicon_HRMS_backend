@@ -17,11 +17,13 @@ from app.api.dependencies import (
 )
 from app.db.session import get_db
 from app.schemas.attendance import (
+    AdminMissingCheckinRequest,
     AdminMissingCheckoutRequest,
     AttendanceChallengeComplete,
     AttendanceChallengeCreate,
 )
 from app.services.attendance import (
+    add_missing_checkin,
     add_missing_checkout,
     complete_attendance_challenge,
     create_attendance_challenge,
@@ -264,6 +266,26 @@ def create_missing_checkout(
         db,
         entry_id,
         data.exit_time,
+        reason=data.reason,
+        actor_id=user.id,
+        ip_address=request.client.host if request.client else None,
+    )
+
+
+@router.post("/employees/{employee_id}/missing-checkin", status_code=201)
+def create_missing_checkin(
+    employee_id: UUID,
+    data: AdminMissingCheckinRequest,
+    request: Request,
+    user: Principal = Depends(require_admin),
+    db: Session = Depends(get_db),
+):
+    """Create a missing check-in with an audit record."""
+    return add_missing_checkin(
+        db,
+        employee_id,
+        data.target_date,
+        data.entry_time,
         reason=data.reason,
         actor_id=user.id,
         ip_address=request.client.host if request.client else None,
